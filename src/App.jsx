@@ -255,62 +255,17 @@ function getMonthOptions() {
 // fetchStockMap(symbols) → { [symbol]: { name, price, yesterdayClose } }
 // 可被庫存頁與自選股共用
 
-function parseTwPrice(v) {
-  const n = parseFloat(String(v ?? '').replace(/,/g, '').split('_')[0])
-  return !isNaN(n) && n > 0 ? n : null
+// z='-' 時用委買賣中間價估算現價
+function bidAskMid(a, b) {
+  const ask = parseFloat((a || '').split('_')[0])
+  const bid = parseFloat((b || '').split('_')[0])
+  if (!isNaN(ask) && ask > 0 && !isNaN(bid) && bid > 0) return (ask + bid) / 2
+  if (!isNaN(ask) && ask > 0) return ask
+  if (!isNaN(bid) && bid > 0) return bid
+  return null
 }
 
-function pickTwPrice(item, limitUp, limitDown) {
-  const z  = parseTwPrice(item.z)
-  const pz = parseTwPrice(item.pz)
-  const oz = parseTwPrice(item.oz)
-  if (z !== null) return { price: z, priceSource: 'z' }
-  if (pz !== null) return { price: pz, priceSource: 'pz' }
-  if (oz !== null) return { price: oz, priceSource: 'oz' }
-
-  const firstAsk = parseTwPrice(item.a)
-  const firstBid = parseTwPrice(item.b)
-  if (limitUp !== null && firstBid === limitUp && firstAsk === null) {
-    return { price: limitUp, priceSource: 'limit' }
-  }
-  if (limitDown !== null && firstAsk === limitDown && firstBid === null) {
-    return { price: limitDown, priceSource: 'limit' }
-  }
-  return { price: null, priceSource: 'none' }
-}
-
-function _isTwIntraday() {
-  const now = new Date()
-  const day = now.getDay()
-  if (day === 0 || day === 6) return false
-  const minutes = now.getHours() * 60 + now.getMinutes()
-  return minutes >= 9 * 60 && minutes < 13 * 60 + 35
-}
-
-function buildMissingYahooTwStock(symbol) {
-  return {
-    name: symbol,
-    price: null,
-    yesterdayClose: 0,
-    basePrice: 0,
-    limitUp: null,
-    limitDown: null,
-    priceSource: 'yahoo-none',
-    strictPrice: true,
-  }
-}
-
-async function fetchYahooTwStockMap(symbols) {
-  if (symbols.length === 0) return {}
-
-  const url = `/api/tw-yahoo-stock?symbols=${encodeURIComponent(symbols.join(','))}`
-  const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`Yahoo API failed: ${res.status}`)
-
-  return await res.json()
-}
-
-async function fetchTwseStockMap(symbols) {
+async function fetchStockMap(symbols) {
   if (symbols.length === 0) return {}
 
   const exChList = symbols
@@ -327,16 +282,18 @@ async function fetchTwseStockMap(symbols) {
   const map = {}
   for (const item of items) {
     if (!item.c) continue
-    const yc = parseTwPrice(item.y)
+    const yc    = parseFloat(item.y)
+    const rawZ  = item.z !== '-' ? parseFloat(item.z) : null
+    const mid   = (rawZ === null) ? bidAskMid(item.a, item.b) : null
+    const price = (rawZ !== null && !isNaN(rawZ)) ? rawZ : (mid ?? null)
+    if (price === null && isNaN(yc)) continue
 
     // 漲停/跌停價：去除逗號等非數字字符後 parseFloat
-    const limitUp   = parseTwPrice(item.u)
-    const limitDown = parseTwPrice(item.w)
-    const { price, priceSource } = pickTwPrice(item, limitUp, limitDown)
-    if (price === null && yc === null) continue
+    const limitUp   = parseFloat((item.u || '').replace(/,/g, '').split('_')[0])
+    const limitDown = parseFloat((item.w || '').replace(/,/g, '').split('_')[0])
 
-    const ycValid  = yc !== null
-    const limValid = limitUp !== null && limitDown !== null
+    const ycValid  = !isNaN(yc) && yc > 0
+    const limValid = !isNaN(limitUp) && limitUp > 0 && !isNaN(limitDown) && limitDown > 0
 
     // referencePrice = (漲停 + 跌停) / 2，代表當日基準價（除息日會與昨收不同）
     const referencePrice = limValid ? (limitUp + limitDown) / 2 : (ycValid ? yc : 0)
@@ -350,8 +307,7 @@ async function fetchTwseStockMap(symbols) {
 
     map[item.c] = {
       name:           item.n,
-      price,                               // null = 無可用成交/參考價，不使用買賣中間價估算
-      priceSource,                         // z / pz / oz / limit / none（內部除錯用，不顯示）
+      price,                               // null = 完全無法估算現價
       yesterdayClose: ycValid ? yc : 0,
       basePrice,
       limitUp:   limValid ? limitUp   : null,
@@ -359,24 +315,6 @@ async function fetchTwseStockMap(symbols) {
     }
   }
   return map
-}
-
-async function fetchStockMap(symbols) {
-  if (symbols.length === 0) return {}
-
-  if (!_isTwIntraday()) {
-    return fetchTwseStockMap(symbols)
-  }
-
-  const indexSymbols = symbols.filter(s => s === 't00')
-  const stockSymbols = symbols.filter(s => s !== 't00')
-  const [indexMap, yahooMap] = await Promise.all([
-    fetchTwseStockMap(indexSymbols),
-    fetchYahooTwStockMap(stockSymbols).catch(() => Object.fromEntries(
-      stockSymbols.map(sym => [sym, buildMissingYahooTwStock(sym)])
-    )),
-  ])
-  return { ...indexMap, ...yahooMap }
 }
 
 // ─── Taiwan stock session cache（同頁面載入期間有效，不寫 localStorage）────────
@@ -565,7 +503,7 @@ async function fetchPrices(holdings, force = false) {
     }
     // price: 有即時成交價用它；否則保留已存價格（若從未有資料才用昨收補底）
     const price = found.price !== null ? found.price
-                : (found.strictPrice ? 0 : (h.price > 0 ? h.price : found.yesterdayClose))
+                : (h.price > 0 ? h.price : found.yesterdayClose)
     return { ...h, price, yesterdayClose: found.yesterdayClose, basePrice: found.basePrice }
   })
 }
@@ -1153,7 +1091,7 @@ function WatchlistForm({ onSave, onCancel, existingSymbols = [] }) {
       onSave({
         symbol:         sym,
         name:           info.name || name.trim() || sym,
-        price:          info.price !== null ? info.price : 0,
+        price:          info.price,
         yesterdayClose: info.yesterdayClose,
         basePrice:      info.basePrice,
         limitUp:        info.limitUp,
@@ -1364,7 +1302,7 @@ function WatchlistPage() {
             const found = map[item.symbol]
             if (!found) return item
             const price = found.price !== null ? found.price
-                        : (found.strictPrice ? 0 : (item.price > 0 ? item.price : found.yesterdayClose))
+                        : (item.price > 0 ? item.price : found.yesterdayClose)
             return {
               ...item,
               price,
@@ -1595,8 +1533,8 @@ function WatchlistRow({ item, fixed = false, onDelete, dragHandle }) {
   const sign  = changeAmt > 0 ? '+' : ''
 
   // 漲停/跌停判定
-  const isLimitUp   = !fixed && item.limitUp   > 0 && item.price >= item.limitUp - 0.001
-  const isLimitDown = !fixed && item.limitDown  > 0 && item.price <= item.limitDown + 0.001
+  const isLimitUp   = !fixed && item.limitUp   > 0 && item.price >= item.limitUp
+  const isLimitDown = !fixed && item.limitDown  > 0 && item.price <= item.limitDown
 
   return (
     <div className="border-b border-gray-100 last:border-b-0">
