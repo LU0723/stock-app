@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { calculateXIRR } from './utils/xirr'
 import { getMonthlyReturns, getCumulativeReturn } from './utils/performance'
+import { isFinitePrice, mergeRealtimeQuote, parseStockQuote } from './utils/twQuote'
 import {
   DndContext, closestCenter,
   PointerSensor, TouchSensor,
@@ -255,16 +256,6 @@ function getMonthOptions() {
 // fetchStockMap(symbols) → { [symbol]: { name, price, yesterdayClose } }
 // 可被庫存頁與自選股共用
 
-// z='-' 時用委買賣中間價估算現價
-function bidAskMid(a, b) {
-  const ask = parseFloat((a || '').split('_')[0])
-  const bid = parseFloat((b || '').split('_')[0])
-  if (!isNaN(ask) && ask > 0 && !isNaN(bid) && bid > 0) return (ask + bid) / 2
-  if (!isNaN(ask) && ask > 0) return ask
-  if (!isNaN(bid) && bid > 0) return bid
-  return null
-}
-
 async function fetchStockMap(symbols) {
   if (symbols.length === 0) return {}
 
@@ -282,36 +273,37 @@ async function fetchStockMap(symbols) {
   const map = {}
   for (const item of items) {
     if (!item.c) continue
-    const yc    = parseFloat(item.y)
-    const rawZ  = item.z !== '-' ? parseFloat(item.z) : null
-    const mid   = (rawZ === null) ? bidAskMid(item.a, item.b) : null
-    const price = (rawZ !== null && !isNaN(rawZ)) ? rawZ : (mid ?? null)
-    if (price === null && isNaN(yc)) continue
+    const quote = parseStockQuote(item)
+    const price = quote.displayPrice
+    if (!isFinitePrice(price) && !isFinitePrice(quote.previousClose)) continue
 
-    // 漲停/跌停價：去除逗號等非數字字符後 parseFloat
-    const limitUp   = parseFloat((item.u || '').replace(/,/g, '').split('_')[0])
-    const limitDown = parseFloat((item.w || '').replace(/,/g, '').split('_')[0])
-
-    const ycValid  = !isNaN(yc) && yc > 0
-    const limValid = !isNaN(limitUp) && limitUp > 0 && !isNaN(limitDown) && limitDown > 0
+    const ycValid  = isFinitePrice(quote.previousClose) && quote.previousClose > 0
+    const limValid = isFinitePrice(quote.limitUp) && quote.limitUp > 0 &&
+                     isFinitePrice(quote.limitDown) && quote.limitDown > 0
 
     // referencePrice = (漲停 + 跌停) / 2，代表當日基準價（除息日會與昨收不同）
-    const referencePrice = limValid ? (limitUp + limitDown) / 2 : (ycValid ? yc : 0)
+    const referencePrice = limValid ? (quote.limitUp + quote.limitDown) / 2 : (ycValid ? quote.previousClose : 0)
 
     // basePrice：預設用昨收；若 referencePrice 與昨收差距 > 3%（除息/除權日），才改用 referencePrice
     const basePrice = (() => {
       if (!ycValid) return referencePrice
-      if (limValid && Math.abs(referencePrice - yc) / yc > 0.03) return referencePrice
-      return yc
+      if (limValid && Math.abs(referencePrice - quote.previousClose) / quote.previousClose > 0.03) return referencePrice
+      return quote.previousClose
     })()
 
     map[item.c] = {
       name:           item.n,
       price,                               // null = 完全無法估算現價
-      yesterdayClose: ycValid ? yc : 0,
+      lastPrice:      quote.lastPrice,
+      bestBid:        quote.bestBid,
+      bestAsk:        quote.bestAsk,
+      priceSource:    quote.priceSource,
+      yesterdayClose: ycValid ? quote.previousClose : 0,
       basePrice,
-      limitUp:   limValid ? limitUp   : null,
-      limitDown: limValid ? limitDown : null,
+      limitUp:        isFinitePrice(quote.limitUp) ? quote.limitUp : null,
+      limitDown:      isFinitePrice(quote.limitDown) ? quote.limitDown : null,
+      isLimitUp:      quote.isLimitUp,
+      isLimitDown:    quote.isLimitDown,
     }
   }
   return map
@@ -501,10 +493,7 @@ async function fetchPrices(holdings, force = false) {
       console.warn(`[股價更新] 找不到 ${h.symbol}（${h.name}），保留原有資料`)
       return h
     }
-    // price: 有即時成交價用它；否則保留已存價格（若從未有資料才用昨收補底）
-    const price = found.price !== null ? found.price
-                : (h.price > 0 ? h.price : found.yesterdayClose)
-    return { ...h, price, yesterdayClose: found.yesterdayClose, basePrice: found.basePrice }
+    return mergeRealtimeQuote(h, found)
   })
 }
 
@@ -516,6 +505,8 @@ function calcStock(h) {
   if (h.price === 0 || refPrice === 0) {
     return {
       code: h.symbol, name: h.name, shares: h.shares, avgCost: h.avgCost,
+      limitUp: h.limitUp, limitDown: h.limitDown,
+      isLimitUp: h.isLimitUp, isLimitDown: h.isLimitDown,
       price: h.price, changePercent: 0, todayPnL: 0, totalPnL: 0, returnRate: 0,
     }
   }
@@ -525,6 +516,10 @@ function calcStock(h) {
     shares: h.shares,
     avgCost: h.avgCost,
     price: h.price,
+    limitUp: h.limitUp,
+    limitDown: h.limitDown,
+    isLimitUp: h.isLimitUp,
+    isLimitDown: h.isLimitDown,
     changePercent: ((h.price - refPrice) / refPrice) * 100,
     todayPnL:  Math.round((h.price - refPrice) * h.shares),
     totalPnL:  Math.round((h.price - h.avgCost) * h.shares),
@@ -758,6 +753,15 @@ function HoldingForm({ initial, onSave, onCancel }) {
     onSave({
       price:          initial?.price          ?? 0,
       yesterdayClose: initial?.yesterdayClose ?? 0,
+      basePrice:      initial?.basePrice,
+      limitUp:        initial?.limitUp,
+      limitDown:      initial?.limitDown,
+      isLimitUp:      initial?.isLimitUp,
+      isLimitDown:    initial?.isLimitDown,
+      lastPrice:      initial?.lastPrice,
+      bestBid:        initial?.bestBid,
+      bestAsk:        initial?.bestAsk,
+      priceSource:    initial?.priceSource,
       name:    form.name.trim(),
       symbol:  form.symbol.trim().toUpperCase(),
       shares,
@@ -864,6 +868,8 @@ function ConfirmDeleteModal({ title, message, onConfirm, onCancel }) {
 function StockRow({ stock, onEdit, onDelete }) {
   const [showActions, setShowActions] = useState(false)
   const [showDeleteModal, setShowDeleteModal] = useState(false)
+  const isLimitUp = stock.isLimitUp === true
+  const isLimitDown = stock.isLimitDown === true
   return (
     <div className="border-b border-gray-200 last:border-b-0">
       <div className="px-4 pt-3.5 pb-3" onClick={() => setShowActions(prev => !prev)}>
@@ -875,9 +881,16 @@ function StockRow({ stock, onEdit, onDelete }) {
             <p className="text-xs text-gray-600 mt-0.5">{stock.code}</p>
           </div>
           <div className="text-right">
-            <p className="text-lg font-semibold text-gray-900 tabular-nums">
-              {stock.price > 0 ? stock.price.toFixed(2) : '--'}
-            </p>
+            {isLimitUp || isLimitDown ? (
+              <span className={`inline-block text-lg font-semibold text-white rounded-md px-2 py-0.5 tabular-nums
+                ${isLimitUp ? 'bg-red-500' : 'bg-green-600'}`}>
+                {stock.price > 0 ? stock.price.toFixed(2) : '--'}
+              </span>
+            ) : (
+              <p className="text-lg font-semibold text-gray-900 tabular-nums">
+                {stock.price > 0 ? stock.price.toFixed(2) : '--'}
+              </p>
+            )}
             <PercentText value={stock.changePercent} className="text-sm mt-0.5" />
           </div>
         </div>
@@ -1096,6 +1109,12 @@ function WatchlistForm({ onSave, onCancel, existingSymbols = [] }) {
         basePrice:      info.basePrice,
         limitUp:        info.limitUp,
         limitDown:      info.limitDown,
+        isLimitUp:      info.isLimitUp,
+        isLimitDown:    info.isLimitDown,
+        lastPrice:      info.lastPrice,
+        bestBid:        info.bestBid,
+        bestAsk:        info.bestAsk,
+        priceSource:    info.priceSource,
       })
     } catch {
       setError('查詢失敗，請稍後再試')
@@ -1289,7 +1308,7 @@ function WatchlistPage() {
 
       const taiexInfo = map['t00']
       if (taiexInfo) {
-        const taiexPrice = taiexInfo.price !== null ? taiexInfo.price : taiex.price
+        const taiexPrice = isFinitePrice(taiexInfo.price) ? taiexInfo.price : taiex.price
         setTaiex({ ...TAIEX_INIT, price: taiexPrice, yesterdayClose: taiexInfo.yesterdayClose })
       }
 
@@ -1301,16 +1320,7 @@ function WatchlistPage() {
           items: cat.items.map(item => {
             const found = map[item.symbol]
             if (!found) return item
-            const price = found.price !== null ? found.price
-                        : (item.price > 0 ? item.price : found.yesterdayClose)
-            return {
-              ...item,
-              price,
-              yesterdayClose: found.yesterdayClose,
-              basePrice:      found.basePrice,
-              limitUp:        found.limitUp,
-              limitDown:      found.limitDown,
-            }
+            return mergeRealtimeQuote(item, found)
           }),
         }
       }
@@ -1533,8 +1543,8 @@ function WatchlistRow({ item, fixed = false, onDelete, dragHandle }) {
   const sign  = changeAmt > 0 ? '+' : ''
 
   // 漲停/跌停判定
-  const isLimitUp   = !fixed && item.limitUp   > 0 && item.price >= item.limitUp
-  const isLimitDown = !fixed && item.limitDown  > 0 && item.price <= item.limitDown
+  const isLimitUp   = !fixed && item.isLimitUp === true
+  const isLimitDown = !fixed && item.isLimitDown === true
 
   return (
     <div className="border-b border-gray-100 last:border-b-0">
