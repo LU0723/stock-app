@@ -32,6 +32,22 @@ test('locked limit down with ask only uses ask and flags limit down', () => {
   assert.equal(quote.isLimitDown, true)
 })
 
+test('locked limit down skips zero ask placeholder and uses first positive ask', () => {
+  const quote = parseStockQuote({
+    z: '-',
+    a: '0.0000_499.0000_499.5000_',
+    b: '-',
+    u: '609.0000',
+    w: '499.0000',
+    y: '554.0000',
+  })
+
+  assert.equal(quote.displayPrice, 499)
+  assert.equal(quote.priceSource, 'ask')
+  assert.equal(quote.isLimitUp, false)
+  assert.equal(quote.isLimitDown, true)
+})
+
 test('trade price uses last price and does not flag normal trade as limit', () => {
   const quote = parseStockQuote({
     z: '105.00',

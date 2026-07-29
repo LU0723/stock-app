@@ -10,12 +10,14 @@ export function parseMisPrice(value) {
   const text = String(value).replace(/,/g, '').trim()
   if (!text || text === '-') return null
 
-  for (const part of text.split('|')) {
-    const candidate = part.trim().split('_')[0].trim()
-    if (!candidate || candidate === '-') continue
+  for (const group of text.split('|')) {
+    for (const part of group.split('_')) {
+      const candidate = part.trim()
+      if (!candidate || candidate === '-') continue
 
-    const price = Number(candidate)
-    if (Number.isFinite(price)) return price
+      const price = Number(candidate)
+      if (Number.isFinite(price) && price > 0) return price
+    }
   }
 
   return null
