@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { calculateXIRR } from './utils/xirr'
 import { getMonthlyReturns, getCumulativeReturn } from './utils/performance'
-import { isFinitePrice, mergeRealtimeQuote, parseStockQuote } from './utils/twQuote'
+import { mergeRealtimeQuote } from './utils/twQuote'
+import { fetchStockMap, fetchStockMapCached, getCachedTaiwanIndex, quoteStatus, quoteTimeText, twRefreshInterval } from './utils/twMarket'
+import { useTwAutoRefresh } from './hooks/useTwAutoRefresh'
 import {
   DndContext, closestCenter,
   PointerSensor, TouchSensor,
@@ -251,119 +253,6 @@ function getMonthOptions() {
   return options
 }
 
-// ─── 共用股價 API ─────────────────────────────────────────────────────────────
-//
-// fetchStockMap(symbols) → { [symbol]: { name, price, yesterdayClose } }
-// 可被庫存頁與自選股共用
-
-async function fetchStockMap(symbols) {
-  if (symbols.length === 0) return {}
-
-  const exChList = symbols
-    .flatMap(s => [`tse_${s}.tw`, `otc_${s}.tw`])
-    .join('|')
-
-  const url = `/api/stock?ex_ch=${exChList}`
-  const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`API 錯誤：${res.status}`)
-
-  const data  = await res.json()
-  const items = data.msgArray ?? []
-
-  const map = {}
-  for (const item of items) {
-    if (!item.c) continue
-    const quote = parseStockQuote(item)
-    const price = quote.displayPrice
-    if (!isFinitePrice(price) && !isFinitePrice(quote.previousClose)) continue
-
-    const ycValid  = isFinitePrice(quote.previousClose) && quote.previousClose > 0
-    const limValid = isFinitePrice(quote.limitUp) && quote.limitUp > 0 &&
-                     isFinitePrice(quote.limitDown) && quote.limitDown > 0
-
-    // referencePrice = (漲停 + 跌停) / 2，代表當日基準價（除息日會與昨收不同）
-    const referencePrice = limValid ? (quote.limitUp + quote.limitDown) / 2 : (ycValid ? quote.previousClose : 0)
-
-    // basePrice：預設用昨收；若 referencePrice 與昨收差距 > 3%（除息/除權日），才改用 referencePrice
-    const basePrice = (() => {
-      if (!ycValid) return referencePrice
-      if (limValid && Math.abs(referencePrice - quote.previousClose) / quote.previousClose > 0.03) return referencePrice
-      return quote.previousClose
-    })()
-
-    map[item.c] = {
-      name:           item.n,
-      price,                               // null = 完全無法估算現價
-      lastPrice:      quote.lastPrice,
-      bestBid:        quote.bestBid,
-      bestAsk:        quote.bestAsk,
-      priceSource:    quote.priceSource,
-      yesterdayClose: ycValid ? quote.previousClose : 0,
-      basePrice,
-      limitUp:        isFinitePrice(quote.limitUp) ? quote.limitUp : null,
-      limitDown:      isFinitePrice(quote.limitDown) ? quote.limitDown : null,
-      isLimitUp:      quote.isLimitUp,
-      isLimitDown:    quote.isLimitDown,
-    }
-  }
-  return map
-}
-
-// ─── Taiwan stock session cache（同頁面載入期間有效，不寫 localStorage）────────
-//
-// 時段規則（台股）：
-//   盤中 08:30~13:35  → 30 秒 TTL，超過才重抓
-//   收盤後（13:35+）   → 必須 fetchedAt >= 當日 13:35 才算收盤後 cache，可沿用整日
-//   防呆：fetchedAt < 13:35 但現在已收盤 → 仍需重抓一次，避免沿用盤中舊價
-
-const _twStockCache = {}    // { [symbol]: { ...stockData, fetchedAt: ms } }
-
-function _isTwAfterClose() {
-  const now = new Date()
-  const day = now.getDay()   // 0=Sun, 6=Sat
-  if (day === 0 || day === 6) return true
-  return now.getHours() * 60 + now.getMinutes() >= 13 * 60 + 35
-}
-
-function _todayCloseMs() {
-  const d = new Date()
-  d.setHours(13, 35, 0, 0)
-  return d.getTime()
-}
-
-function _isTwCacheValid(fetchedAt) {
-  if (!fetchedAt) return false
-  if (_isTwAfterClose()) {
-    return fetchedAt >= _todayCloseMs()   // 收盤後：必須是收盤後抓到的才算有效
-  }
-  return Date.now() - fetchedAt < 30_000  // 盤中：30 秒 TTL
-}
-
-// 所有台股 fetch 都走這裡；force=true 強制跳過 cache（手動刷新用）
-async function fetchStockMapCached(symbols, force = false) {
-  if (symbols.length === 0) return {}
-  const now     = Date.now()
-  const toFetch = force
-    ? symbols
-    : symbols.filter(s => !_isTwCacheValid(_twStockCache[s]?.fetchedAt))
-
-  if (toFetch.length > 0) {
-    const fresh = await fetchStockMap(toFetch)
-    for (const [sym, data] of Object.entries(fresh)) {
-      _twStockCache[sym] = { ...data, fetchedAt: now }
-    }
-  }
-
-  const result = {}
-  for (const sym of symbols) {
-    if (_twStockCache[sym]) {
-      const { fetchedAt: _ft, ...data } = _twStockCache[sym]
-      result[sym] = data
-    }
-  }
-  return result
-}
-
 // 台灣加權指數近一年高點：抓 TWSE exchangeReport/FMTQIK 歷史月資料
 // 直接前端 fetch（www.twse.com.tw 支援 CORS），不需 proxy
 async function fetchYearHigh() {
@@ -406,22 +295,6 @@ async function fetchYearHigh() {
 
   if (maxPrice === 0) throw new Error('無法取得近一年高點資料')
   return maxPrice
-}
-
-// 台灣加權指數（代碼 t00）
-async function fetchTaiwanIndex() {
-  const url = '/api/stock?ex_ch=tse_t00.tw'
-  const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`API 錯誤：${res.status}`)
-  const data  = await res.json()
-  const items = data.msgArray ?? []
-  const item  = items[0]
-  if (!item) throw new Error('無加權指數資料')
-  const z  = item.z !== '-' ? parseFloat(item.z) : null
-  const y  = parseFloat(item.y)
-  const price = z !== null && !isNaN(z) ? z : (!isNaN(y) ? y : null)
-  if (price === null) throw new Error('加權指數無法解析')
-  return price
 }
 
 // ─── 美股報價 API（Yahoo Finance，約 15 分鐘延遲）─────────────────────────────
@@ -483,34 +356,21 @@ async function fetchUsStockMapCached(symbols, force = false) {
   return result
 }
 
-// 庫存頁專用：套用價格到 holdings 陣列
-async function fetchPrices(holdings, force = false) {
-  if (holdings.length === 0) return holdings
-  const map = await fetchStockMapCached(holdings.map(h => h.symbol), force)
-  return holdings.map(h => {
-    const found = map[h.symbol]
-    if (!found) {
-      console.warn(`[股價更新] 找不到 ${h.symbol}（${h.name}），保留原有資料`)
-      return h
-    }
-    return mergeRealtimeQuote(h, found)
-  })
-}
-
 // ─── 計算邏輯 ─────────────────────────────────────────────────────────────────
 
 function calcStock(h) {
-  // basePrice：一般日=昨收，除息/除權日（差距>3%）=漲跌停均值
+  // 使用來源基準價，缺少時退回昨收。
   const refPrice = h.basePrice ?? h.yesterdayClose
-  if (h.price === 0 || refPrice === 0) {
+  if (!(h.price > 0) || !(refPrice > 0)) {
     return {
-      code: h.symbol, name: h.name, shares: h.shares, avgCost: h.avgCost,
+      quote: h, code: h.symbol, name: h.name, shares: h.shares, avgCost: h.avgCost,
       limitUp: h.limitUp, limitDown: h.limitDown,
       isLimitUp: h.isLimitUp, isLimitDown: h.isLimitDown,
       price: h.price, changePercent: 0, todayPnL: 0, totalPnL: 0, returnRate: 0,
     }
   }
   return {
+    quote: h,
     code: h.symbol,
     name: h.name,
     shares: h.shares,
@@ -615,6 +475,23 @@ function PercentText({ value, className = '' }) {
   return <span className={`${twColor(value)} ${className}`}>{sign}{value.toFixed(2)}%</span>
 }
 
+function oldestTwQuote(quotes) {
+  return [...quotes].sort((a, b) => (a.quoteTime || 0) - (b.quoteTime || 0))[0]
+}
+
+function QuoteInfo({ quote, className = '' }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 10_000)
+    return () => clearInterval(timer)
+  }, [])
+  if (!quote) return null
+  return <p className={`flex flex-wrap gap-x-2 text-[10px] text-gray-500 leading-relaxed ${className}`}>
+    <span>{quoteStatus(quote, now)}</span>
+    {quote.priceSource !== 'trade' && quote.tradeTime && <span>最後成交 {Number.isFinite(quote.lastPrice) ? `${quote.lastPrice.toFixed(2)} · ` : ''}{quoteTimeText(quote.tradeTime)}</span>}
+  </p>
+}
+
 // ─── Top Bar ──────────────────────────────────────────────────────────────────
 
 function TopBar({ lastUpdated, isFetching, onRefresh, onBackup, onLongPress }) {
@@ -636,7 +513,7 @@ function TopBar({ lastUpdated, isFetching, onRefresh, onBackup, onLongPress }) {
       >台股持股 (TWD)</h1>
       <div className="flex items-center gap-2">
         <span className="text-[11px] text-gray-500">
-          {isFetching ? '更新中...' : `更新 ${lastUpdated}`}
+          {isFetching ? '更新中...' : `行情 ${lastUpdated}`}
         </span>
         <button
           onClick={onBackup}
@@ -918,6 +795,7 @@ function StockRow({ stock, onEdit, onDelete }) {
           <span>·</span>
           <span>成本 {formatNumber(Math.round(stock.shares * stock.avgCost))}</span>
         </div>
+        <QuoteInfo quote={stock.quote} className="mt-1" />
       </div>
 
       {showActions && (
@@ -1180,10 +1058,12 @@ function WatchlistForm({ onSave, onCancel, existingSymbols = [] }) {
 function WatchlistPage() {
   const [watchlistMap, setWatchlistMap] = useState(loadWatchlist)
   const [activeTab,    setActiveTab]    = useState(WATCH_KEYS[0])
-  const [taiex,        setTaiex]        = useState(TAIEX_INIT)
+  const [taiex,        setTaiex]        = useState(() => getCachedTaiwanIndex() ?? TAIEX_INIT)
   const [showForm,     setShowForm]     = useState(false)
   const [isFetching,   setIsFetching]   = useState(false)
   const [lastUpdated,  setLastUpdated]  = useState('--')
+  const [fetchError, setFetchError] = useState(null)
+  const refreshCount = useRef(0)
   const [sortLocked,   setSortLocked]   = useState(loadSortLocked)
   const [renamingKey,  setRenamingKey]  = useState(null)
   const [renameInput,  setRenameInput]  = useState('')
@@ -1298,47 +1178,45 @@ function WatchlistPage() {
   )
 
   async function refreshWatchlist(currentMap, force = false) {
+    refreshCount.current += 1
     setIsFetching(true)
-    try {
-      const allSymbols = [...new Set(
-        WATCH_KEYS.flatMap(wk => (currentMap[wk]?.items ?? []).map(i => i.symbol))
-      )]
-      const symbols = ['t00', ...allSymbols]
-      const map     = await fetchStockMapCached(symbols, force)
-
-      const taiexInfo = map['t00']
-      if (taiexInfo) {
-        const taiexPrice = isFinitePrice(taiexInfo.price) ? taiexInfo.price : taiex.price
-        setTaiex({ ...TAIEX_INIT, price: taiexPrice, yesterdayClose: taiexInfo.yesterdayClose })
-      }
-
-      const updatedMap = {}
-      for (const wk of WATCH_KEYS) {
-        const cat = currentMap[wk] ?? { name: DEFAULT_WATCHLIST[wk].name, items: [] }
-        updatedMap[wk] = {
-          ...cat,
-          items: cat.items.map(item => {
-            const found = map[item.symbol]
-            if (!found) return item
-            return mergeRealtimeQuote(item, found)
-          }),
-        }
-      }
-      setWatchlistMap(updatedMap)
-      saveWatchlist(updatedMap)
-      setLastUpdated(
-        new Date().toLocaleString('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
-      )
-    } catch (err) {
-      console.error('[自選股更新失敗]', err)
-    } finally {
-      setIsFetching(false)
+    setFetchError(null)
+    const errors = []
+    const symbols = [...new Set((currentMap[activeTab]?.items ?? []).map(i => i.symbol))]
+    function applyMap(map) {
+      setWatchlistMap(prev => {
+        const next = Object.fromEntries(WATCH_KEYS.map(wk => [wk, {
+          ...prev[wk], items: prev[wk].items.map(item => mergeRealtimeQuote(item, map[item.symbol])),
+        }]))
+        saveWatchlist(next)
+        return next
+      })
+      const oldest = oldestTwQuote(Object.values(map))
+      if (oldest) setLastUpdated(quoteTimeText(oldest.quoteTime))
     }
+    // Index paints independently, without waiting for the stock batch.
+    await Promise.all([
+      (async () => {
+        try {
+          const map = await fetchStockMapCached(['t00'], force)
+          if (map.t00) setTaiex(prev => mergeRealtimeQuote(prev, map.t00))
+        } catch (err) { errors.push(err.message) }
+      })(),
+      (async () => {
+        try { applyMap(await fetchStockMapCached(symbols, force)) }
+        catch (err) {
+          if (err.quotes) applyMap(err.quotes)
+          errors.push(err.message)
+        }
+      })(),
+    ])
+    setFetchError(errors.length ? [...new Set(errors)].join('；') : null)
+    refreshCount.current -= 1
+    setIsFetching(refreshCount.current > 0)
   }
 
-  useEffect(() => {
-    refreshWatchlist(loadWatchlist())
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const visibleSymbolsKey = [...new Set(['t00', ...list.map(i => i.symbol)])].sort().join(',')
+  useTwAutoRefresh(() => refreshWatchlist(watchlistMap), visibleSymbolsKey)
 
   function addItem(item) {
     saveMap({ ...watchlistMap, [activeTab]: { ...activeCat, items: [...list, item] } })
@@ -1349,9 +1227,10 @@ function WatchlistPage() {
     saveMap({ ...watchlistMap, [activeTab]: { ...activeCat, items: list.filter(i => i.symbol !== symbol) } })
   }
 
-  const taiexHasP  = taiex.price > 0 && taiex.yesterdayClose > 0
-  const taiexChAmt = taiexHasP ? taiex.price - taiex.yesterdayClose : 0
-  const taiexChPct = taiexHasP ? (taiexChAmt / taiex.yesterdayClose) * 100 : 0
+  const taiexHasP  = taiex.price > 0
+  const taiexHasReference = taiexHasP && taiex.yesterdayClose > 0
+  const taiexChAmt = taiexHasReference ? taiex.price - taiex.yesterdayClose : 0
+  const taiexChPct = taiexHasReference ? (taiexChAmt / taiex.yesterdayClose) * 100 : 0
   const taiexColor = taiexHasP ? (taiexChAmt > 0 ? 'text-red-500' : taiexChAmt < 0 ? 'text-green-600' : 'text-gray-400') : 'text-gray-300'
   const taiexArrow = taiexChAmt > 0 ? '▲' : taiexChAmt < 0 ? '▼' : ''
   const taiexSign  = taiexChAmt > 0 ? '+' : ''
@@ -1363,7 +1242,7 @@ function WatchlistPage() {
         <h1 className="text-lg font-semibold text-gray-900 tracking-wide">自選股</h1>
         <div className="flex items-center gap-2">
           <span className="text-[11px] text-gray-500">
-            {isFetching ? '更新中...' : `更新 ${lastUpdated}`}
+            {isFetching ? '更新中...' : `來源更新 ${lastUpdated}`}
           </span>
           <button
             onClick={() => refreshWatchlist(watchlistMap, true)}
@@ -1374,6 +1253,9 @@ function WatchlistPage() {
           </button>
         </div>
       </div>
+
+      <p className="px-4 py-1 text-[10px] text-gray-500">盤中每 {twRefreshInterval() / 1000} 秒更新目前分類 · 回到 App 自動查價</p>
+      {fetchError && <p role="status" className="mx-4 my-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">{fetchError}；保留上次資料</p>}
 
       {/* 加權指數列（格式同自選股列） */}
       <div className="border-b border-gray-100">
@@ -1392,14 +1274,16 @@ function WatchlistPage() {
           </div>
           <div className={`w-28 text-right ${taiexColor}`}>
             <p className="text-base tabular-nums">
-              {taiexHasP ? `${taiexArrow}${Math.abs(taiexChAmt).toFixed(2)}` : '--'}
+              {taiexHasReference ? `${taiexArrow}${Math.abs(taiexChAmt).toFixed(2)}` : '--'}
             </p>
             <p className="text-sm mt-0.5 tabular-nums">
-              {taiexHasP ? `${taiexSign}${taiexChPct.toFixed(2)}%` : '--'}
+              {taiexHasReference ? `${taiexSign}${taiexChPct.toFixed(2)}%` : '--'}
             </p>
           </div>
         </div>
       </div>
+
+      <QuoteInfo quote={taiex} className="px-4 pb-2 -mt-1" />
 
       {/* 分類 Tab（長按改名） */}
       <div className="flex border-b border-gray-100">
@@ -1587,6 +1471,8 @@ function WatchlistRow({ item, fixed = false, onDelete, dragHandle }) {
           </p>
         </div>
       </div>
+
+      <QuoteInfo quote={item} className="px-4 pb-2 -mt-1" />
 
       {/* 刪除動作列 */}
       {showActions && !fixed && (
@@ -4427,31 +4313,29 @@ export default function App() {
   async function refreshPrices(currentHoldings, force = false) {
     setIsFetching(true)
     setFetchError(null)
-    try {
-      const updated = await fetchPrices(currentHoldings, force)
-      updateHoldings(updated)
-      setLastUpdated(
-        new Date().toLocaleString('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
-      )
-    } catch (err) {
-      console.error('[股價更新失敗]', err)
-      setFetchError('無法取得最新股價，顯示最後已知資料')
-    } finally {
-      setIsFetching(false)
+    function applyMap(map) {
+      setHoldings(prev => {
+        const next = prev.map(h => mergeRealtimeQuote(h, map[h.symbol]))
+        saveHoldings(next)
+        return next
+      })
+      const oldest = oldestTwQuote(Object.values(map))
+      if (oldest) setLastUpdated(quoteTimeText(oldest.quoteTime))
     }
+    try { applyMap(await fetchStockMapCached(currentHoldings.map(h => h.symbol), force)) }
+    catch (err) {
+      if (err.quotes) applyMap(err.quotes)
+      setFetchError(`${err.message}；顯示最後已知資料`)
+    } finally { setIsFetching(false) }
   }
 
   useEffect(() => {
-    refreshPrices(loadHoldings())
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const prevPageRef = useRef(activePage)
-  useEffect(() => {
-    if (prevPageRef.current !== 'portfolio' && activePage === 'portfolio') {
-      refreshPrices(loadHoldings())
-    }
-    prevPageRef.current = activePage
-  }, [normalTab, advancedTab, advancedMode]) // eslint-disable-line react-hooks/exhaustive-deps
+    // Shared client coalesces startup, StrictMode and watchlist index requests.
+    fetchStockMapCached(['t00']).catch(() => {})
+  }, [])
+  const holdingsSymbolsKey = [...new Set(holdings.map(h => h.symbol))].sort().join(',')
+  useTwAutoRefresh(() => refreshPrices(holdings), holdingsSymbolsKey,
+    (activePage === 'portfolio' || activePage === 'exposure') && modal === null)
 
   async function handleAdd(newHolding) {
     const date = newHolding.buyDate || todayStr()
@@ -4530,6 +4414,7 @@ export default function App() {
             </p>
           )}
           <SummaryCard summary={summary} />
+          <p className="mx-4 mb-2 text-[10px] text-gray-500">盤中每 {twRefreshInterval() / 1000} 秒更新行情</p>
           <StockList
             stocks={stocks}
             onAdd={() => setModal('add')}

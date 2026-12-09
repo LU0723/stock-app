@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mergeRealtimeQuote, parseStockQuote } from '../src/utils/twQuote.js'
+import { mergeRealtimeQuote, parseStockQuote, reconcileQuote } from '../src/utils/twQuote.js'
 
 test('locked limit up with bid only uses bid and flags limit up', () => {
   const quote = parseStockQuote({
@@ -114,4 +114,70 @@ test('refresh-style merge preserves limit data and flags across updates', () => 
   assert.equal(merged.limitDown, 90)
   assert.equal(merged.isLimitUp, true)
   assert.equal(merged.isLimitDown, false)
+})
+
+test('unlocking a limit clears its badge while preserving holdings and history', () => {
+  const changes = [{ date: '2026-12-09', shares: 100 }]
+  const old = { symbol: '2330', shares: 100, changes, price: 110, isLimitUp: true }
+  const updated = mergeRealtimeQuote(old, { provider: 'twse', price: 109, priceSource: 'trade', isLimitUp: false, isLimitDown: false })
+  assert.equal(updated.price, 109)
+  assert.equal(updated.isLimitUp, false)
+  assert.equal(updated.shares, 100)
+  assert.equal(updated.changes, changes)
+})
+
+const execution = {
+  symbol: '2330', provider: 'twse', priceSource: 'trade', price: 2120, lastPrice: 2120,
+  quoteTime: Date.parse('2026-12-09T09:54:05+08:00'),
+  tradeTime: Date.parse('2026-12-09T09:54:05+08:00'),
+  priceTime: Date.parse('2026-12-09T09:54:05+08:00'),
+  bestBid: 2115, bestAsk: 2120, limitUp: 2340, limitDown: 1920,
+}
+
+test('a reloaded saved holding cannot be overwritten by the older snapshot from the screenshot', () => {
+  const saved = JSON.parse(JSON.stringify({ ...execution, shares: 1000, avgCost: 1800, changes: [{ shares: 1000 }] }))
+  const older = { ...execution, price: 2115, lastPrice: 2115,
+    quoteTime: Date.parse('2026-12-09T09:54:00+08:00'),
+    tradeTime: Date.parse('2026-12-09T09:52:50+08:00') }
+  const merged = mergeRealtimeQuote(saved, older)
+  assert.equal(merged, saved)
+  assert.equal(merged.price, 2120)
+  assert.equal(merged.tradeTime, execution.tradeTime)
+  assert.equal(merged.shares, 1000)
+})
+
+test('newer book time cannot move the known execution price and time backwards', () => {
+  const newerBook = { ...execution, quoteTime: execution.quoteTime + 10000,
+    price: 2115, lastPrice: 2115, tradeTime: execution.tradeTime - 75000 }
+  const q = reconcileQuote(execution, newerBook)
+  assert.equal(q.quoteTime, newerBook.quoteTime)
+  assert.equal(q.tradeTime, execution.tradeTime)
+  assert.equal(q.lastPrice, 2120)
+  assert.equal(q.price, 2120)
+  assert.equal(q.priceTime, execution.tradeTime)
+})
+
+test('preserving a known execution still permits a new locked limit book', () => {
+  const incoming = { ...execution, quoteTime: execution.quoteTime + 10000, price: 2340,
+    bestBid: 2340, bestAsk: null, priceSource: 'bid', isLimitUp: true,
+    lastPrice: 2115, tradeTime: execution.tradeTime - 75000 }
+  const q = reconcileQuote(execution, incoming)
+  assert.equal(q.price, 2340)
+  assert.equal(q.isLimitUp, true)
+  assert.equal(q.priceSource, 'bid')
+  assert.equal(q.priceTime, incoming.quoteTime)
+  assert.equal(q.lastPrice, 2120)
+  assert.equal(q.tradeTime, execution.tradeTime)
+})
+
+test('the next trading day does not inherit the previous day execution', () => {
+  const incoming = { ...execution, quoteTime: Date.parse('2026-12-10T08:40:00+08:00'),
+    tradeTime: null, lastPrice: null, priceSource: 'previousClose' }
+  assert.equal(reconcileQuote(execution, incoming), incoming)
+})
+
+test('a genuinely newer execution updates its price and time together', () => {
+  const incoming = { ...execution, quoteTime: execution.quoteTime + 10000,
+    tradeTime: execution.tradeTime + 5000, price: 2125, lastPrice: 2125 }
+  assert.equal(reconcileQuote(execution, incoming), incoming)
 })

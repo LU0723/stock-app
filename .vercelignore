@@ -1,0 +1,5 @@
+experiments/
+services/
+tests/
+.env*
+README.md

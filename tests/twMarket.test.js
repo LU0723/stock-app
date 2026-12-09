@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createTwQuoteClient, taiwanSession, quoteStatus, twRefreshInterval } from '../src/utils/twMarket.js'
+
+const start = Date.parse('2026-12-02T10:00:00+08:00')
+const quote = (symbol, time = start) => ({ symbol, provider: 'twse', price: 100,
+  fetchedAt: time, quoteTime: time, tradeTime: time - 120_000, priceSource: 'trade' })
+const ok = quotes => ({ ok: true, json: async () => ({ quotes }) })
+
+test('Taipei session boundaries ignore host timezone and weekends', () => {
+  for (const [time, active] of [['2026-12-02T08:29:59+08:00', false], ['2026-12-02T08:30:00+08:00', true],
+    ['2026-12-02T13:39:59+08:00', true], ['2026-12-02T13:40:00+08:00', false], ['2026-12-05T10:00:00+08:00', false]]) {
+    assert.equal(taiwanSession(Date.parse(time)).active, active)
+  }
+  assert.equal(twRefreshInterval(10), 20_000)
+  assert.equal(twRefreshInterval(25), 20_000)
+  assert.equal(twRefreshInterval(26), 20_000)
+})
+
+test('price freshness uses execution time for trades and book time for estimates', () => {
+  assert.doesNotMatch(quoteStatus(quote('2330'), start), /較早報價/)
+  assert.doesNotMatch(quoteStatus({ ...quote('2330'), tradeTime: start - 199000 }, start), /較早報價/)
+  assert.match(quoteStatus({ ...quote('2330'), tradeTime: start - 201000 }, start), /較早報價/)
+  assert.match(quoteStatus({ price: 100 }, start), /舊報價.*時間未知/)
+  assert.match(quoteStatus({ ...quote('2330'), priceSource: 'mid' }, start), /均價估算/)
+  assert.doesNotMatch(quoteStatus({ ...quote('2330'), priceSource: 'mid', priceTime: start }, start), /較早報價/)
+  assert.match(quoteStatus({ ...quote('2330'), priceTime: null }, start), /時間未知.*較早報價/)
+  assert.match(quoteStatus({ ...quote('2330'), priceSource: 'bid', isLimitUp: true }, start), /漲停買價/)
+  assert.match(quoteStatus({ ...quote('2330'), priceSource: 'ask', isLimitDown: true }, start), /跌停賣價/)
+})
+
+test('startup index coalesces and persists, expires in session, and forced refresh bypasses client cache', async () => {
+  let calls = 0, time = start, saved
+  const store = { getItem: () => saved, setItem: (_, value) => { saved = value } }
+  const client = createTwQuoteClient({ now: () => time, storage: () => store,
+    fetchImpl: async () => { calls++; return ok({ t00: quote('t00', time) }) } })
+  await Promise.all([client.fetchQuotes(['t00']), client.fetchQuotes(['t00'])])
+  assert.equal(calls, 1)
+  assert.equal(client.cachedIndex().price, 100)
+  assert.equal(JSON.parse(saved).symbol, 't00')
+  await client.fetchQuotes(['t00'])
+  assert.equal(calls, 1)
+  time += 5_001
+  await client.fetchQuotes(['t00'])
+  assert.equal(calls, 2)
+  await client.fetchQuotes(['t00'], true)
+  assert.equal(calls, 3)
+  const reopened = createTwQuoteClient({ now: () => time, storage: () => store })
+  assert.equal(reopened.cachedIndex().fetchedAt, time)
+})
+
+test('corrupt persistent index cannot poison cache indefinitely', () => {
+  const client = createTwQuoteClient({ now: () => start, storage: () => ({ getItem: () => JSON.stringify({ symbol: 't00', price: 100, provider: 'fugle' }) }) })
+  assert.equal(client.cachedIndex(), null)
+})
+
+test('partial errors retain successful quotes and stop requests during 429 backoff', async () => {
+  let calls = 0, time = start
+  const client = createTwQuoteClient({ now: () => time, storage: () => null,
+    fetchImpl: async () => {
+      calls++
+      return { ok: true, json: async () => ({ quotes: { '2330': quote('2330', time) },
+        errors: { '0050': '額度暫滿' }, retryAfterSeconds: 60 }) }
+    } })
+  await assert.rejects(client.fetchQuotes(['2330', '0050']), err => {
+    assert.equal(err.quotes['2330'].price, 100)
+    assert.match(err.message, /0050/)
+    return true
+  })
+  await assert.rejects(client.fetchQuotes(['0050']), /行情查詢暫停/)
+  assert.equal(calls, 1)
+  time += 60_001
+  await client.fetchQuotes(['2330'])
+  assert.equal(calls, 2)
+})
+
+test('failed network request is released so later retries can recover', async () => {
+  let calls = 0
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async () => {
+    if (++calls === 1) throw Error('offline')
+    return ok({ '2330': quote('2330') })
+  } })
+  await assert.rejects(client.fetchQuotes(['2330']), /offline/)
+  assert.equal((await client.fetchQuotes(['2330']))['2330'].price, 100)
+})
+
+test('a slow stock request cannot delay the independent index request', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async url => {
+    if (!decodeURIComponent(url).includes('t00')) await gate
+    return ok(decodeURIComponent(url).includes('t00') ? { t00: quote('t00') } : { '2330': quote('2330') })
+  } })
+  let stocksDone = false
+  const stockRequest = client.fetchQuotes(['2330']).then(result => { stocksDone = true; return result })
+  assert.equal((await client.fetchQuotes(['t00'])).t00.price, 100)
+  assert.equal(stocksDone, false)
+  release()
+  await stockRequest
+})
+
+test('upstream refresh failure remains visible while preserving the last known quote', async () => {
+  const old = quote('2330', start - 120000)
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async () => ({
+    ok: true, json: async () => ({ quotes: { '2330': old }, errors: { '2330': '來源更新失敗' } }),
+  }) })
+  await assert.rejects(client.fetchQuotes(['2330']), error => {
+    assert.equal(error.quotes['2330'].quoteTime, start - 120000)
+    assert.match(error.message, /來源更新失敗/)
+    return true
+  })
+})
+
+test('stable sorted URLs enable edge reuse and only manual refresh asks to bypass caches', async () => {
+  const urls = [], options = []
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async (url, opt) => {
+    urls.push(url); options.push(opt)
+    return ok({ '2330': quote('2330'), '0050': quote('0050') })
+  } })
+  await client.fetchQuotes(['2330', '0050'])
+  await client.fetchQuotes(['2330', '0050'], true)
+  assert.equal(new URL(urls[0], 'https://test.local').searchParams.get('symbols'), '0050,2330')
+  assert.ok(!urls[0].includes('fresh='))
+  assert.ok(urls[1].endsWith('&fresh=1'))
+  assert.equal(options[0].cache, undefined)
+})
+
+test('a late edge response cannot overwrite a newer manual refresh', async () => {
+  let calls = 0, time = start
+  const client = createTwQuoteClient({ now: () => time, storage: () => null, fetchImpl: async () => {
+    calls++
+    return ok({ '2330': calls === 1 ? quote('2330', start) : { ...quote('2330', start - 1000), price: 90 } })
+  } })
+  await client.fetchQuotes(['2330'], true)
+  time += 5001
+  assert.equal((await client.fetchQuotes(['2330']))['2330'].price, 100)
+})
+
+test('client cache keeps the latest known trade when source updates include an older trade', async () => {
+  let calls = 0, time = start
+  const client = createTwQuoteClient({ now: () => time, storage: () => null, fetchImpl: async () => {
+    calls++
+    return ok({ '2330': calls === 1 ? quote('2330')
+      : { ...quote('2330', time), price: 90, lastPrice: 90, tradeTime: start - 180000 } })
+  } })
+  await client.fetchQuotes(['2330'])
+  time += 5001
+  const q = (await client.fetchQuotes(['2330']))['2330']
+  assert.equal(q.quoteTime, time)
+  assert.equal(q.tradeTime, start - 120000)
+  assert.equal(q.price, 100)
+  assert.equal(q.lastPrice, 100)
+})

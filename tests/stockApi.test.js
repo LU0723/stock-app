@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createStockHandler } from '../api/stock.js'
+import { parseMisQuote } from '../src/utils/twQuote.js'
+
+function response() {
+  return { code: 200, headers: {}, setHeader(k, v) { this.headers[k] = v },
+    status(code) { this.code = code; return this }, json(body) { this.body = body; return this } }
+}
+const request = symbols => ({ method: 'GET', query: { symbols } })
+const start = Date.parse('2026-12-07T10:00:00+08:00')
+const item = (c, time = start) => ({ c, n: '測試', z: '105', y: '100', d: '20261207', t: '09:59:58', tlong: String(time) })
+const ok = items => ({ ok: true, json: async () => ({ rtcode: '0000', msgArray: items }) })
+
+test('keyless batches include both markets, with an independent index and request coalescing', async () => {
+  const calls = []
+  let time = start, release
+  const gate = new Promise(resolve => { release = resolve })
+  const handler = createStockHandler({ now: () => time, fetchImpl: async (url, options) => {
+    const channels = new URL(url).searchParams.get('ex_ch')
+    calls.push({ channels, options })
+    await gate
+    return ok(channels.includes('t00') ? [item('t00')] : [item('2330'), { c: '', z: '-' }])
+  } })
+  const a = response(), b = response()
+  const pa = handler(request('t00,2330,2330'), a)
+  const pb = handler(request('2330'), b)
+  release()
+  await Promise.all([pa, pb])
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].channels, 'tse_t00.tw')
+  assert.equal(calls[1].channels, 'tse_2330.tw|otc_2330.tw')
+  assert.equal(calls[0].options.cache, 'no-store')
+  assert.equal(calls[0].options.headers.Authorization, undefined)
+  assert.equal(a.body.quotes.t00.provider, 'twse')
+  assert.equal(a.headers['Cache-Control'], 'private, no-store')
+  await handler(request('2330'), response())
+  assert.equal(calls.length, 2)
+  time += 5001
+  await handler(request('2330'), response())
+  assert.equal(calls.length, 3)
+})
+
+test('partial index failure preserves stocks and respects upstream cooldown', async () => {
+  let calls = 0, time = start
+  const handler = createStockHandler({ now: () => time, fetchImpl: async url => {
+    calls++
+    return new URL(url).searchParams.get('ex_ch').includes('t00') ? { ok: false, status: 429 } : ok([item('2330')])
+  } })
+  const res = response()
+  await handler(request('t00,2330'), res)
+  assert.equal(res.code, 200)
+  assert.ok(res.body.quotes['2330'])
+  assert.ok(res.body.errors.t00)
+  assert.equal(res.headers['Retry-After'], '60')
+  const retry = response()
+  await handler(request('0050'), retry)
+  assert.equal(retry.code, 429)
+  assert.equal(calls, 2)
+  time += 60001
+  await handler(request('2330'), response())
+  assert.equal(calls, 3)
+})
+
+test('source failure retains old quote with original timestamps and an explicit error', async () => {
+  let time = start, calls = 0
+  const handler = createStockHandler({ now: () => time, fetchImpl: async () => {
+    if (++calls > 1) throw Error('upstream-internal-url')
+    return ok([item('2330')])
+  } })
+  await handler(request('2330'), response())
+  time += 60000
+  const res = response()
+  await handler(request('2330'), res)
+  assert.equal(res.body.quotes['2330'].fetchedAt, start)
+  assert.equal(res.body.quotes['2330'].quoteTime, start)
+  assert.ok(res.body.errors['2330'])
+  assert.ok(!JSON.stringify(res.body).includes('upstream-internal-url'))
+})
+
+test('rejects invalid symbols, methods and malformed upstream responses', async () => {
+  const handler = createStockHandler({ fetchImpl: async () => ({ ok: true, json: async () => ({ rtcode: '9999' }) }) })
+  for (const symbols of ['', '../2330', ['2330'], Array.from({ length: 31 }, (_, i) => String(1000 + i)).join(',')]) {
+    const res = response()
+    await handler(request(symbols), res)
+    assert.equal(res.code, 400)
+  }
+  const post = response()
+  await handler({ method: 'POST' }, post)
+  assert.equal(post.code, 405)
+  const fail = response()
+  await handler(request('2330'), fail)
+  assert.equal(fail.code, 502)
+})
+
+test('source update, last trade and retrieval timestamps remain distinct', () => {
+  const q = parseMisQuote({ ...item('2330'), trade: { z: '105', t: '09:59:50' } }, start + 5000)
+  assert.equal(q.quoteTime, start)
+  assert.equal(q.tradeTime, start - 10000)
+  assert.equal(q.fetchedAt, start + 5000)
+  assert.equal(q.basePrice, 100)
+  const unknown = parseMisQuote({ c: '2330', z: '105' }, start)
+  assert.equal(unknown.quoteTime, null)
+  assert.equal(parseMisQuote({ c: '2330', z: '-', b: '0_110_', a: '-', y: '100' }).priceSource, 'bid')
+})
+
+test('quote-only ETF updates retain a recent actual execution ahead of a book estimate', () => {
+  const q = parseMisQuote({ ...item('0050'), z: '-', b: '91.05_', a: '91.10_',
+    trade: { z: '91.10', t: '09:59:50' } }, start + 5000)
+  assert.equal(q.price, 91.10)
+  assert.equal(q.priceSource, 'trade')
+  assert.equal(q.tradeTime, start - 10000)
+  assert.equal(q.quoteTime, start)
+  const missing = parseMisQuote({ ...item('0050'), z: '-', b: '91.05_', a: '91.10_',
+    trade: { z: '0', t: '09:59:50' } })
+  assert.equal(missing.priceSource, 'mid')
+})
+
+test('invalid or mismatched nested trades cannot attach a false price or timestamp', () => {
+  for (const t of ['-', '11:00:00']) {
+    const q = parseMisQuote({ ...item('0050'), z: '-', b: '91.05_', a: '91.10_', trade: { z: '91.10', t } })
+    assert.equal(q.priceSource, 'mid')
+    assert.equal(q.tradeTime, null)
+  }
+  const q = parseMisQuote({ ...item('2330'), trade: { z: '104', t: '09:59:50' } })
+  assert.equal(q.price, 105)
+  assert.equal(q.tradeTime, start - 2000)
+})
+
+test('a normal older execution stays an execution instead of switching to a midpoint by age', () => {
+  const now = Date.parse('2026-12-09T09:34:08+08:00')
+  const sourceTime = Date.parse('2026-12-09T09:34:04+08:00')
+  const q = parseMisQuote({ c: '00675L', d: '20261209', t: '09:34:04', tlong: String(sourceTime),
+    z: '-', y: '208.1', b: '203.2000_203.1500_', a: '203.6000_203.7000_',
+    trade: { z: '202.5', t: '09:23:40' } }, now)
+  assert.equal(q.price, 202.5)
+  assert.equal(q.priceSource, 'trade')
+  assert.equal(q.priceTime, Date.parse('2026-12-09T09:23:40+08:00'))
+  assert.equal(q.lastPrice, 202.5)
+  assert.equal(q.tradeTime, Date.parse('2026-12-09T09:23:40+08:00'))
+})
+
+test('locked limit prices override older nested trades and preserve the actual execution separately', () => {
+  const sourceAt = Date.parse('2026-12-09T10:00:00+08:00')
+  const row = { c: '2330', d: '20261209', t: '10:00:00', tlong: String(sourceAt),
+    z: '-', y: '100', u: '110', w: '90', trade: { z: '100', t: '09:00:00' } }
+  const up = parseMisQuote({ ...row, b: '0_110_109.5_', a: '-' }, sourceAt)
+  assert.equal(up.price, 110)
+  assert.equal(up.priceSource, 'bid')
+  assert.equal(up.isLimitUp, true)
+  assert.equal(up.isLimitDown, false)
+  assert.equal(up.lastPrice, 100)
+  assert.equal(up.tradeTime, Date.parse('2026-12-09T09:00:00+08:00'))
+  assert.equal(up.priceTime, sourceAt)
+  const down = parseMisQuote({ ...row, b: '-', a: '0_90_90.5_', trade: { z: '110', t: '09:00:00' } }, sourceAt)
+  assert.equal(down.price, 90)
+  assert.equal(down.priceSource, 'ask')
+  assert.equal(down.isLimitUp, false)
+  assert.equal(down.isLimitDown, true)
+})
+
+test('leveraged ETF limits use exchange values, and absent books do not invent a limit price', () => {
+  const q = parseMisQuote({ c: '00631L', z: '-', a: '19.75_', b: '-', y: '24.68', u: '29.61', w: '19.75' })
+  assert.equal(q.price, 19.75)
+  assert.equal(q.isLimitDown, true)
+  const missing = parseMisQuote({ c: '2330', z: '-', a: '-', b: '-', y: '100', u: '110', w: '90' })
+  assert.equal(missing.price, 100)
+  assert.equal(missing.priceSource, 'previousClose')
+  assert.equal(missing.isLimitUp, false)
+  assert.equal(missing.isLimitDown, false)
+})
+
+test('manual refresh bypasses warm memory and edge cache, ordinary success permits short edge reuse', async () => {
+  let calls = 0
+  const handler = createStockHandler({ now: () => start, fetchImpl: async () => { calls++; return ok([item('2330')]) } })
+  const regular = response()
+  await handler(request('2330'), regular)
+  assert.equal(regular.headers['Vercel-CDN-Cache-Control'], 'public, s-maxage=5, stale-while-revalidate=30')
+  await handler(request('2330'), response())
+  assert.equal(calls, 1)
+  const manual = response()
+  await handler({ method: 'GET', query: { symbols: '2330', fresh: '1' } }, manual)
+  assert.equal(calls, 2)
+  assert.equal(manual.headers['Vercel-CDN-Cache-Control'], 'no-store')
+})
+
+test('stale or crossed books do not replace an execution; after close keep the actual trade', () => {
+  const now = Date.parse('2026-12-09T09:34:08+08:00')
+  const row = { c: '00675L', d: '20261209', t: '09:34:04',
+    tlong: String(Date.parse('2026-12-09T09:34:04+08:00')), z: '-', y: '208.1',
+    b: '203.2_', a: '203.6_', trade: { z: '202.5', t: '09:23:40' } }
+  for (const modified of [{ tlong: String(now - 120000) }, { b: '204_' }]) {
+    const q = parseMisQuote({ ...row, ...modified }, now)
+    assert.equal(q.priceSource, 'trade')
+    assert.equal(q.priceTime, Date.parse('2026-12-09T09:23:40+08:00'))
+  }
+  const afterClose = parseMisQuote(row, Date.parse('2026-12-09T14:00:00+08:00'))
+  assert.equal(afterClose.price, 202.5)
+  assert.equal(afterClose.priceSource, 'trade')
+})
+
+test('backend cache accepts newer source updates without regressing the known execution', async () => {
+  let time = start, calls = 0
+  const handler = createStockHandler({ now: () => time, fetchImpl: async () => {
+    calls++
+    return ok(calls === 1 ? [item('2330')] : [{ ...item('2330', time), z: '-', trade: { z: '104', t: '09:58:00' } }])
+  } })
+  const first = response()
+  await handler(request('2330'), first)
+  time += 5001
+  const second = response()
+  await handler(request('2330'), second)
+  assert.equal(second.body.quotes['2330'].quoteTime, time)
+  assert.equal(second.body.quotes['2330'].tradeTime, first.body.quotes['2330'].tradeTime)
+  assert.equal(second.body.quotes['2330'].price, 105)
+})

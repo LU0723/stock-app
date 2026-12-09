@@ -1,9 +1,28 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import { createStockHandler } from './api/stock.js'
 
-export default defineConfig({
+export default defineConfig(() => {
+  const stockHandler = createStockHandler()
+  function mountStockApi(server) {
+    server.middlewares.use('/api/stock', (req, res, next) => {
+      const url = new URL(req.url, 'http://localhost')
+      if (url.pathname !== '/') return next()
+      req.query = Object.fromEntries(url.searchParams)
+      res.status = code => { res.statusCode = code; return res }
+      res.json = body => {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify(body))
+      }
+      stockHandler(req, res).catch(() => {
+        res.status(500).json({ error: '行情服務暫時無法使用' })
+      })
+    })
+  }
+  return {
   plugins: [
+    { name: 'local-stock-api', configureServer: mountStockApi, configurePreviewServer: mountStockApi },
     react(),
     VitePWA({
       registerType: 'autoUpdate',
@@ -74,4 +93,5 @@ export default defineConfig({
       },
     },
   },
+  }
 })
