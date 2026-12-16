@@ -27,6 +27,7 @@ test('price freshness uses execution time for trades and book time for estimates
   assert.match(quoteStatus({ ...quote('2330'), priceTime: null }, start), /時間未知.*較早報價/)
   assert.match(quoteStatus({ ...quote('2330'), priceSource: 'bid', isLimitUp: true }, start), /漲停買價/)
   assert.match(quoteStatus({ ...quote('2330'), priceSource: 'ask', isLimitDown: true }, start), /跌停賣價/)
+  assert.match(quoteStatus({ ...quote('2330'), isTrial: true }, start), /試撮中/)
 })
 
 test('startup index coalesces and persists, expires in session, and forced refresh bypasses client cache', async () => {

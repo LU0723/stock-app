@@ -31,7 +31,7 @@ export function quoteStatus(quote, now = Date.now()) {
   const label = { twse: '證交所', fugle: '富果', shioaji: '永豐' }[quote?.provider] ?? '舊報價'
   const kind = quote.isLimitUp && quote.priceSource === 'bid' ? '漲停買價'
     : quote.isLimitDown && quote.priceSource === 'ask' ? '跌停賣價' : source[quote.priceSource]
-  return `${label} · ${quoteTimeText(priceTime)}${kind ? ` · ${kind}` : ''}${taiwanSession(now).active && outdated ? ' · 較早報價' : ''}`
+  return `${label} · ${quoteTimeText(priceTime)}${kind ? ` · ${kind}` : ''}${quote.isTrial ? ' · 試撮中' : ''}${taiwanSession(now).active && outdated ? ' · 較早報價' : ''}`
 }
 
 export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), now = Date.now,

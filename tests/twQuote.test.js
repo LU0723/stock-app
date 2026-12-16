@@ -32,7 +32,7 @@ test('locked limit down with ask only uses ask and flags limit down', () => {
   assert.equal(quote.isLimitDown, true)
 })
 
-test('locked limit down skips zero ask placeholder and uses first positive ask', () => {
+test('a leading zero is a market order and cannot be valued as the next priced ask', () => {
   const quote = parseStockQuote({
     z: '-',
     a: '0.0000_499.0000_499.5000_',
@@ -42,10 +42,11 @@ test('locked limit down skips zero ask placeholder and uses first positive ask',
     y: '554.0000',
   })
 
-  assert.equal(quote.displayPrice, 499)
-  assert.equal(quote.priceSource, 'ask')
+  assert.equal(quote.displayPrice, 554)
+  assert.equal(quote.priceSource, 'previousClose')
+  assert.equal(quote.askIsMarket, true)
   assert.equal(quote.isLimitUp, false)
-  assert.equal(quote.isLimitDown, true)
+  assert.equal(quote.isLimitDown, false)
 })
 
 test('trade price uses last price and does not flag normal trade as limit', () => {
@@ -160,6 +161,7 @@ test('newer book time cannot move the known execution price and time backwards',
 test('preserving a known execution still permits a new locked limit book', () => {
   const incoming = { ...execution, quoteTime: execution.quoteTime + 10000, price: 2340,
     bestBid: 2340, bestAsk: null, priceSource: 'bid', isLimitUp: true,
+    bidIsEmpty: false, askIsEmpty: true, bidIsMarket: false, askIsMarket: false, isTrial: false,
     lastPrice: 2115, tradeTime: execution.tradeTime - 75000 }
   const q = reconcileQuote(execution, incoming)
   assert.equal(q.price, 2340)
@@ -180,4 +182,15 @@ test('a genuinely newer execution updates its price and time together', () => {
   const incoming = { ...execution, quoteTime: execution.quoteTime + 10000,
     tradeTime: execution.tradeTime + 5000, price: 2125, lastPrice: 2125 }
   assert.equal(reconcileQuote(execution, incoming), incoming)
+})
+
+test('market orders and unknown book sides do not imply an empty side at a limit', () => {
+  for (const b of ['0', '0.0000_', '0_54.9_', undefined, 'unknown']) {
+    const q = parseStockQuote({ z: '55.5', b, a: '49.8_', y: '55.3', u: '60.8', w: '49.8', ts: '0' })
+    assert.equal(q.displayPrice, 55.5)
+    assert.equal(q.isLimitDown, false)
+  }
+  const up = parseStockQuote({ z: '55.5', b: '60.8_', a: '0_', y: '55.3', u: '60.8', w: '49.8', ts: '0' })
+  assert.equal(up.displayPrice, 55.5)
+  assert.equal(up.isLimitUp, false)
 })

@@ -101,7 +101,7 @@ test('source update, last trade and retrieval timestamps remain distinct', () =>
   assert.equal(q.basePrice, 100)
   const unknown = parseMisQuote({ c: '2330', z: '105' }, start)
   assert.equal(unknown.quoteTime, null)
-  assert.equal(parseMisQuote({ c: '2330', z: '-', b: '0_110_', a: '-', y: '100' }).priceSource, 'bid')
+  assert.equal(parseMisQuote({ c: '2330', z: '-', b: '0_110_', a: '-', y: '100' }).priceSource, 'previousClose')
 })
 
 test('quote-only ETF updates retain a recent actual execution ahead of a book estimate', () => {
@@ -144,7 +144,7 @@ test('locked limit prices override older nested trades and preserve the actual e
   const sourceAt = Date.parse('2026-12-09T10:00:00+08:00')
   const row = { c: '2330', d: '20261209', t: '10:00:00', tlong: String(sourceAt),
     z: '-', y: '100', u: '110', w: '90', trade: { z: '100', t: '09:00:00' } }
-  const up = parseMisQuote({ ...row, b: '0_110_109.5_', a: '-' }, sourceAt)
+  const up = parseMisQuote({ ...row, b: '110_109.5_', a: '-' }, sourceAt)
   assert.equal(up.price, 110)
   assert.equal(up.priceSource, 'bid')
   assert.equal(up.isLimitUp, true)
@@ -152,7 +152,7 @@ test('locked limit prices override older nested trades and preserve the actual e
   assert.equal(up.lastPrice, 100)
   assert.equal(up.tradeTime, Date.parse('2026-12-09T09:00:00+08:00'))
   assert.equal(up.priceTime, sourceAt)
-  const down = parseMisQuote({ ...row, b: '-', a: '0_90_90.5_', trade: { z: '110', t: '09:00:00' } }, sourceAt)
+  const down = parseMisQuote({ ...row, b: '-', a: '90_90.5_', trade: { z: '110', t: '09:00:00' } }, sourceAt)
   assert.equal(down.price, 90)
   assert.equal(down.priceSource, 'ask')
   assert.equal(down.isLimitUp, false)
@@ -213,4 +213,48 @@ test('backend cache accepts newer source updates without regressing the known ex
   assert.equal(second.body.quotes['2330'].quoteTime, time)
   assert.equal(second.body.quotes['2330'].tradeTime, first.body.quotes['2330'].tradeTime)
   assert.equal(second.body.quotes['2330'].price, 105)
+})
+
+test('CTBC closing trial book cannot overwrite the last actual execution with the limit floor', () => {
+  const at = Date.parse('2026-12-16T13:28:00+08:00')
+  const base = { c: '2891', n: '中信金', d: '20261216', t: '13:28:00', tlong: String(at),
+    z: '-', y: '55.3', u: '60.8', w: '49.8', ts: '1', pz: '49.8',
+    trade: { z: '55.5', t: '13:24:59' } }
+  for (const b of ['-', '0.0000_']) {
+    const q = parseMisQuote({ ...base, b, a: '49.8_' }, at)
+    assert.equal(q.price, 55.5)
+    assert.equal(q.priceSource, 'trade')
+    assert.equal(q.priceTime, Date.parse('2026-12-16T13:24:59+08:00'))
+    assert.equal(q.isTrial, true)
+    assert.equal(q.isLimitDown, false)
+  }
+  const noExecution = parseMisQuote({ ...base, trade: undefined, b: '-', a: '49.8_' }, at)
+  assert.equal(noExecution.price, 55.3)
+  assert.equal(noExecution.priceSource, 'previousClose')
+  assert.equal(noExecution.isLimitDown, false)
+  const realLock = parseMisQuote({ ...base, ts: '0', t: '13:20:00', b: '-', a: '49.8_' }, at)
+  assert.equal(realLock.price, 49.8)
+  assert.equal(realLock.isLimitDown, true)
+})
+
+test('retaining a newer execution during trial does not re-enable false limit detection', async () => {
+  const at = Date.parse('2026-12-16T13:24:59+08:00')
+  let time = at, calls = 0
+  const handler = createStockHandler({ now: () => time, fetchImpl: async () => {
+    calls++
+    return ok([{ c: '2891', d: '20261216', t: calls === 1 ? '13:24:59' : '13:28:00', tlong: String(time),
+      z: calls === 1 ? '55.5' : '-', b: calls === 1 ? '55.4_' : '-', a: calls === 1 ? '55.6_' : '49.8_',
+      u: '60.8', w: '49.8', y: '55.3',
+      ts: calls === 1 ? '0' : '1', trade: calls === 1 ? undefined : { z: '55.4', t: '13:20:00' } }])
+  } })
+  const first = response()
+  await handler(request('2891'), first)
+  assert.equal(first.body.quotes['2891'].price, 55.5)
+  time = Date.parse('2026-12-16T13:28:00+08:00')
+  const second = response()
+  await handler(request('2891'), second)
+  assert.equal(second.body.quotes['2891'].price, 55.5)
+  assert.equal(second.body.quotes['2891'].tradeTime, at)
+  assert.equal(second.body.quotes['2891'].isLimitDown, false)
+  assert.equal(second.body.quotes['2891'].isTrial, true)
 })

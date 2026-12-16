@@ -27,14 +27,22 @@ function approxEqual(a, b) {
   return isFinitePrice(a) && isFinitePrice(b) && Math.abs(a - b) <= PRICE_EPSILON
 }
 
-function resolveDisplayPrice({ lastPrice, bestBid, bestAsk, previousClose, limitUp, limitDown }) {
+function parseBookSide(value) {
+  const levels = String(value ?? '').split(/[|_]/).map(level => level.trim()).filter(level => level && level !== '-')
+  // MIS displays a leading zero as a market order, not an empty side.
+  const isMarket = levels.length > 0 && Number(levels[0]) === 0
+  return { price: isMarket ? null : parseMisPrice(value), isMarket,
+    isEmpty: value !== undefined && value !== null && levels.length === 0 }
+}
+
+function resolveDisplayPrice({ lastPrice, bestBid, bestAsk, previousClose, lockedUp, lockedDown, allowBook }) {
   // A locked book is a better current reference than an earlier execution.
-  if (approxEqual(bestBid, limitUp) && !isFinitePrice(bestAsk)) return { displayPrice: bestBid, priceSource: 'bid' }
-  if (approxEqual(bestAsk, limitDown) && !isFinitePrice(bestBid)) return { displayPrice: bestAsk, priceSource: 'ask' }
+  if (lockedUp) return { displayPrice: bestBid, priceSource: 'bid' }
+  if (lockedDown) return { displayPrice: bestAsk, priceSource: 'ask' }
   if (isFinitePrice(lastPrice)) return { displayPrice: lastPrice, priceSource: 'trade' }
-  if (isFinitePrice(bestBid) && !isFinitePrice(bestAsk)) return { displayPrice: bestBid, priceSource: 'bid' }
-  if (isFinitePrice(bestAsk) && !isFinitePrice(bestBid)) return { displayPrice: bestAsk, priceSource: 'ask' }
-  if (isFinitePrice(bestBid) && isFinitePrice(bestAsk) && bestBid <= bestAsk) {
+  if (allowBook && isFinitePrice(bestBid) && !isFinitePrice(bestAsk)) return { displayPrice: bestBid, priceSource: 'bid' }
+  if (allowBook && isFinitePrice(bestAsk) && !isFinitePrice(bestBid)) return { displayPrice: bestAsk, priceSource: 'ask' }
+  if (allowBook && isFinitePrice(bestBid) && isFinitePrice(bestAsk) && bestBid <= bestAsk) {
     return { displayPrice: (bestBid + bestAsk) / 2, priceSource: 'mid' }
   }
   if (isFinitePrice(previousClose)) return { displayPrice: previousClose, priceSource: 'previousClose' }
@@ -43,31 +51,41 @@ function resolveDisplayPrice({ lastPrice, bestBid, bestAsk, previousClose, limit
 
 export function parseStockQuote(item) {
   const lastPrice = parseMisPrice(item?.z)
-  const bestBid = parseMisPrice(item?.b)
-  const bestAsk = parseMisPrice(item?.a)
+  const bid = parseBookSide(item?.b), ask = parseBookSide(item?.a)
+  const bestBid = bid.price, bestAsk = ask.price
+  const bidIsMarket = item?.bidIsMarket ?? bid.isMarket
+  const askIsMarket = item?.askIsMarket ?? ask.isMarket
+  const bidIsEmpty = item?.bidIsEmpty ?? bid.isEmpty
+  const askIsEmpty = item?.askIsEmpty ?? ask.isEmpty
+  const isTrial = String(item?.ts) === '1' || item?.isTrial === true
   const previousClose = parseMisPrice(item?.y)
   const limitUp = parseMisPrice(item?.u)
   const limitDown = parseMisPrice(item?.w)
+  const allowBook = !isTrial && !bidIsMarket && !askIsMarket
+  const lockedUp = allowBook && approxEqual(bestBid, limitUp) && askIsEmpty
+  const lockedDown = allowBook && approxEqual(bestAsk, limitDown) && bidIsEmpty
   const { displayPrice, priceSource } = resolveDisplayPrice({
     lastPrice,
     bestBid,
     bestAsk,
     previousClose,
-    limitUp,
-    limitDown,
+    lockedUp,
+    lockedDown,
+    allowBook,
   })
 
   return {
     lastPrice,
     bestBid,
     bestAsk,
+    isTrial, bidIsMarket, askIsMarket, bidIsEmpty, askIsEmpty,
     previousClose,
     limitUp,
     limitDown,
     displayPrice,
     priceSource,
-    isLimitUp: approxEqual(displayPrice, limitUp) && (priceSource === 'trade' || (priceSource === 'bid' && !isFinitePrice(bestAsk))),
-    isLimitDown: approxEqual(displayPrice, limitDown) && (priceSource === 'trade' || (priceSource === 'ask' && !isFinitePrice(bestBid))),
+    isLimitUp: approxEqual(displayPrice, limitUp) && (priceSource === 'trade' || lockedUp),
+    isLimitDown: approxEqual(displayPrice, limitDown) && (priceSource === 'trade' || lockedDown),
   }
 }
 
@@ -108,7 +126,9 @@ export function reconcileQuote(previous, incoming) {
   // Retain the known price AND execution time, but still accept a newer locked
   // limit book. Do not carry yesterday's execution into a new trading day.
   const selected = parseStockQuote({ z: previousPrice, b: incoming.bestBid, a: incoming.bestAsk,
-    y: incoming.yesterdayClose, u: incoming.limitUp, w: incoming.limitDown })
+    y: incoming.yesterdayClose, u: incoming.limitUp, w: incoming.limitDown,
+    isTrial: incoming.isTrial, bidIsMarket: incoming.bidIsMarket, askIsMarket: incoming.askIsMarket,
+    bidIsEmpty: incoming.bidIsEmpty, askIsEmpty: incoming.askIsEmpty })
   return { ...incoming, lastPrice: previousPrice, tradeTime: previousTradeTime,
     price: selected.displayPrice, priceSource: selected.priceSource,
     priceTime: selected.priceSource === 'trade' ? previousTradeTime : incomingTime,
@@ -178,6 +198,8 @@ export function parseMisQuote(item, fetchedAt = Date.now()) {
     symbol: item.c, name: item.c === 't00' ? '加權指數' : item.n,
     price: parsed.displayPrice, lastPrice: parsed.lastPrice,
     bestBid: parsed.bestBid, bestAsk: parsed.bestAsk,
+    isTrial: parsed.isTrial, bidIsMarket: parsed.bidIsMarket, askIsMarket: parsed.askIsMarket,
+    bidIsEmpty: parsed.bidIsEmpty, askIsEmpty: parsed.askIsEmpty,
     yesterdayClose: parsed.previousClose, basePrice: parsed.previousClose,
     limitUp: parsed.limitUp, limitDown: parsed.limitDown,
     isLimitUp: parsed.isLimitUp, isLimitDown: parsed.isLimitDown,
