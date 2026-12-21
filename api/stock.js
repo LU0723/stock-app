@@ -1,19 +1,34 @@
-import { parseMisQuote, reconcileQuote } from '../src/utils/twQuote.js'
+import { parseMisQuote, reconcileQuote, isCurrentTwQuote } from '../src/utils/twQuote.js'
 
 const ENDPOINT = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
 const CACHE_MS = 5_000
+
+function describeFailure(error) {
+  const status = error.status ?? null
+  if (status === 429) return { code: 'rate_limited', status, message: '證交所限制查詢頻率（HTTP 429），稍後重試' }
+  if (status === 403) return { code: 'access_denied', status, message: '證交所拒絕存取（HTTP 403），稍後重試' }
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return { code: 'timeout', status, message: '證交所行情請求逾時（5 秒），稍後重試' }
+  if (status) return { code: 'upstream_http', status, message: `證交所行情服務回應錯誤（HTTP ${status}）` }
+  if (error.message === 'invalid_response') return { code: 'invalid_response', status, rtcode: error.rtcode ?? null, message: '證交所回傳非預期行情格式或狀態' }
+  if (error instanceof SyntaxError) return { code: 'invalid_json', status, message: '證交所回傳非 JSON 行情資料，無法判定是否拒絕存取' }
+  return { code: 'network_error', status, message: '行情伺服器連線證交所失敗，稍後重試' }
+}
 
 // Short-lived memory only; no keys, broker login, database or paid host.
 export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
   const cache = new Map(), pending = new Map()
   let cooldownUntil = 0
+  let cooldownError = null
   async function readBatch(symbols, force = false) {
+    for (const symbol of symbols) {
+      if (cache.has(symbol) && !isCurrentTwQuote(cache.get(symbol), now())) cache.delete(symbol)
+    }
     const needed = symbols.filter(s => force || !cache.has(s) || now() - cache.get(s).fetchedAt >= CACHE_MS)
     if (!needed.length) return
     const requestKey = [...needed].sort().join(',')
     if (pending.has(requestKey)) return pending.get(requestKey)
     const request = (async () => {
-      if (now() < cooldownUntil) throw Object.assign(new Error('cooldown'), { status: 429 })
+      if (now() < cooldownUntil) throw cooldownError
       const channels = needed.flatMap(s => s === 't00' ? ['tse_t00.tw'] : [`tse_${s}.tw`, `otc_${s}.tw`])
       const url = new URL(ENDPOINT)
       url.searchParams.set('ex_ch', channels.join('|'))
@@ -25,24 +40,31 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
         signal: AbortSignal.timeout(5000), cache: 'no-store', redirect: 'error',
       })
       if (!response.ok) {
-        if (response.status === 429) cooldownUntil = now() + 60_000
         throw Object.assign(new Error('upstream'), { status: response.status })
       }
       const data = await response.json()
-      if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw new Error('invalid_response')
+      if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw Object.assign(new Error('invalid_response'), { rtcode: data.rtcode })
       const fetchedAt = now()
       for (const item of data.msgArray) {
         const symbol = String(item.c ?? '')
         if (!needed.includes(symbol)) continue
         try {
           const quote = parseMisQuote(item, fetchedAt)
+          if (!isCurrentTwQuote(quote, fetchedAt)) continue
           cache.set(symbol, reconcileQuote(cache.get(symbol), quote))
         } catch { /* Empty channel placeholders must not overwrite real quotes. */ }
       }
       while (cache.size > 300) cache.delete(cache.keys().next().value)
     })()
     pending.set(requestKey, request)
-    try { await request } finally { pending.delete(requestKey) }
+    try { await request } catch (error) {
+      if ((error.status === 429 || error.status === 403) && now() >= cooldownUntil) {
+        cooldownUntil = now() + 60_000
+        cooldownError = error
+      }
+      console.warn('twse_quote_failure', { ...describeFailure(error), at: new Date(now()).toISOString(), symbols: needed })
+      throw error
+    } finally { pending.delete(requestKey) }
   }
   return async function handler(req, res) {
     res.setHeader('Cache-Control', 'private, no-store')
@@ -62,13 +84,19 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     const force = req.query?.fresh === '1'
     const results = await Promise.allSettled(groups.map(group => readBatch(group, force)))
     const limited = results.some(r => r.status === 'rejected' && r.reason.status === 429)
-    const quotes = {}, errors = {}
+    const quotes = {}, errors = {}, diagnostics = {}
     groups.forEach((group, i) => {
       for (const symbol of group) {
         const quote = cache.get(symbol)
         if (quote) quotes[symbol] = quote
-        if (results[i].status === 'rejected') errors[symbol] = limited ? '行情來源暫時限制查詢，稍後重試' : '證交所行情暫時無法更新，保留上次資料'
-        else if (!quote) errors[symbol] = '尚無有效報價，請確認代號或稍後重試'
+        if (results[i].status === 'rejected') {
+          const failure = describeFailure(results[i].reason)
+          errors[symbol] = failure.message
+          diagnostics[symbol] = failure
+        } else if (!quote) {
+          errors[symbol] = '尚無當日有效報價，請確認代號或等待證交所更新'
+          diagnostics[symbol] = { code: 'no_today_quote', status: null }
+        }
       }
     })
     if (limited) res.setHeader('Retry-After', '60')
@@ -76,7 +104,7 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=5, stale-while-revalidate=30')
     }
     return res.status(Object.keys(quotes).length ? 200 : limited ? 429 : 502)
-      .json({ quotes, errors, retryAfterSeconds: limited ? 60 : 0 })
+      .json({ quotes, errors, diagnostics, retryAfterSeconds: now() < cooldownUntil ? Math.ceil((cooldownUntil - now()) / 1000) : 0 })
   }
 }
 

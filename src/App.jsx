@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { calculateXIRR } from './utils/xirr'
 import { getMonthlyReturns, getCumulativeReturn } from './utils/performance'
-import { mergeRealtimeQuote } from './utils/twQuote'
+import { mergeRealtimeQuote, clearStaleTwQuote } from './utils/twQuote'
 import { fetchStockMap, fetchStockMapCached, getCachedTaiwanIndex, quoteStatus, quoteTimeText, twRefreshInterval } from './utils/twMarket'
-import { useTwAutoRefresh } from './hooks/useTwAutoRefresh'
+import { useTwAutoRefresh, useTwQuoteDay } from './hooks/useTwAutoRefresh'
 import {
   DndContext, closestCenter,
   PointerSensor, TouchSensor,
@@ -75,7 +75,7 @@ function applyChange(existing, shares, avgCost) {
 function loadHoldings() {
   try {
     const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved) return JSON.parse(saved).map(migrateHolding)
+    if (saved) return JSON.parse(saved).map(migrateHolding).map(h => clearStaleTwQuote(h))
   } catch {}
   return DEFAULT_HOLDINGS
 }
@@ -1056,9 +1056,13 @@ function WatchlistForm({ onSave, onCancel, existingSymbols = [] }) {
 // ─── 自選股頁 ─────────────────────────────────────────────────────────────────
 
 function WatchlistPage() {
-  const [watchlistMap, setWatchlistMap] = useState(loadWatchlist)
+  const [storedWatchlistMap, setWatchlistMap] = useState(loadWatchlist)
+  const quoteDay = useTwQuoteDay()
+  const watchlistMap = useMemo(() => Object.fromEntries(Object.entries(storedWatchlistMap).map(([key, cat]) =>
+    [key, { ...cat, items: cat.items.map(item => clearStaleTwQuote(item)) }])), [storedWatchlistMap, quoteDay])
   const [activeTab,    setActiveTab]    = useState(WATCH_KEYS[0])
-  const [taiex,        setTaiex]        = useState(() => getCachedTaiwanIndex() ?? TAIEX_INIT)
+  const [storedTaiex,  setTaiex]        = useState(() => getCachedTaiwanIndex() ?? TAIEX_INIT)
+  const taiex = clearStaleTwQuote(storedTaiex)
   const [showForm,     setShowForm]     = useState(false)
   const [isFetching,   setIsFetching]   = useState(false)
   const [lastUpdated,  setLastUpdated]  = useState('--')
@@ -1186,7 +1190,7 @@ function WatchlistPage() {
     function applyMap(map) {
       setWatchlistMap(prev => {
         const next = Object.fromEntries(WATCH_KEYS.map(wk => [wk, {
-          ...prev[wk], items: prev[wk].items.map(item => mergeRealtimeQuote(item, map[item.symbol])),
+          ...prev[wk], items: prev[wk].items.map(item => mergeRealtimeQuote(clearStaleTwQuote(item), map[item.symbol])),
         }]))
         saveWatchlist(next)
         return next
@@ -1199,7 +1203,7 @@ function WatchlistPage() {
       (async () => {
         try {
           const map = await fetchStockMapCached(['t00'], force)
-          if (map.t00) setTaiex(prev => mergeRealtimeQuote(prev, map.t00))
+          if (map.t00) setTaiex(prev => mergeRealtimeQuote(clearStaleTwQuote(prev), map.t00))
         } catch (err) { errors.push(err.message) }
       })(),
       (async () => {
@@ -4282,7 +4286,9 @@ function BottomNav({ activePage, onNavigate, advancedMode }) {
 // ─── App Root ─────────────────────────────────────────────────────────────────
 
 export default function App() {
-  const [holdings,    setHoldings]    = useState(loadHoldings)
+  const [storedHoldings, setHoldings] = useState(loadHoldings)
+  const quoteDay = useTwQuoteDay()
+  const holdings = useMemo(() => storedHoldings.map(h => clearStaleTwQuote(h)), [storedHoldings, quoteDay])
   const [modal,       setModal]       = useState(null)
   const [isFetching,  setIsFetching]  = useState(false)
   const [fetchError,  setFetchError]  = useState(null)
@@ -4315,7 +4321,7 @@ export default function App() {
     setFetchError(null)
     function applyMap(map) {
       setHoldings(prev => {
-        const next = prev.map(h => mergeRealtimeQuote(h, map[h.symbol]))
+        const next = prev.map(h => mergeRealtimeQuote(clearStaleTwQuote(h), map[h.symbol]))
         saveHoldings(next)
         return next
       })
@@ -4325,7 +4331,7 @@ export default function App() {
     try { applyMap(await fetchStockMapCached(currentHoldings.map(h => h.symbol), force)) }
     catch (err) {
       if (err.quotes) applyMap(err.quotes)
-      setFetchError(`${err.message}；顯示最後已知資料`)
+      setFetchError(err.message)
     } finally { setIsFetching(false) }
   }
 

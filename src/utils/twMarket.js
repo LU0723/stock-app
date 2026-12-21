@@ -1,4 +1,4 @@
-import { reconcileQuote } from './twQuote.js'
+import { reconcileQuote, isCurrentTwQuote } from './twQuote.js'
 
 export function taiwanSession(now = Date.now()) {
   const date = new Date(now + 8 * 60 * 60 * 1000)
@@ -41,11 +41,15 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
   const indexKey = 'taiex-last-quote-v1'
 
   function cachedIndex() {
+    for (const [symbol, quote] of cache) {
+      if (!isCurrentTwQuote(quote, now())) cache.delete(symbol)
+    }
     if (cache.has('t00')) return cache.get('t00')
     try {
       const quote = JSON.parse(storage()?.getItem(indexKey) ?? 'null')
       if (quote?.symbol === 't00' && Number.isFinite(quote.price) && quote.price > 0 &&
-          Number.isFinite(quote.fetchedAt) && quote.fetchedAt <= now() && quote.provider === 'twse') {
+          Number.isFinite(quote.fetchedAt) && quote.fetchedAt <= now() && quote.provider === 'twse' &&
+          isCurrentTwQuote(quote, now())) {
         cache.set('t00', quote)
         return quote
       }
@@ -74,15 +78,21 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
         const data = await res.json()
         if (data.retryAfterSeconds || res.status === 429) retryAt = now() + (data.retryAfterSeconds || 60) * 1000
         if (!res.ok) throw new Error(data.error || Object.values(data.errors ?? {})[0] || '行情讀取失敗')
+        const accepted = {}
         for (const [symbol, quote] of Object.entries(data.quotes ?? {})) {
           if (!batch.includes(symbol) || quote?.symbol !== symbol || !Number.isFinite(quote.price) || quote.price <= 0) continue
+          if (!isCurrentTwQuote(quote, now())) {
+            data.errors = { ...data.errors, [symbol]: data.errors?.[symbol] || '尚無當日行情，等待證交所更新' }
+            continue
+          }
           const latest = reconcileQuote(cache.get(symbol), quote)
-          data.quotes[symbol] = latest
+          accepted[symbol] = latest
           cache.set(symbol, latest)
           if (symbol === 't00') {
             try { storage()?.setItem(indexKey, JSON.stringify(latest)) } catch { /* optional cache */ }
           }
         }
+        data.quotes = accepted
         return data
       })()
       for (const symbol of batch) pending.set(symbol, request.then(data => {

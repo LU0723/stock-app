@@ -104,6 +104,22 @@ function quoteDay(timestamp) {
   return validTimestamp(timestamp) ? new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 10) : null
 }
 
+export function isCurrentTwQuote(quote, now = Date.now()) {
+  const priceTime = Object.hasOwn(quote ?? {}, 'priceTime') ? quote.priceTime
+    : quote?.priceSource === 'trade' ? quote.tradeTime : quote?.quoteTime
+  return quote?.price > 0 && quote.priceSource !== 'previousClose' &&
+    sourceTimestamp(quote) !== null && quoteDay(quote.quoteTime) === quoteDay(now) &&
+    validTimestamp(priceTime) && priceTime <= now + 5000 && quoteDay(priceTime) === quoteDay(now)
+}
+
+export function clearStaleTwQuote(quote, now = Date.now()) {
+  if (isCurrentTwQuote(quote, now)) return quote
+  return { ...quote, price: 0, yesterdayClose: 0, basePrice: null, lastPrice: null,
+    bestBid: null, bestAsk: null, limitUp: null, limitDown: null,
+    isLimitUp: false, isLimitDown: false, isTrial: false,
+    priceSource: null, priceTime: null, quoteTime: null, tradeTime: null, fetchedAt: null }
+}
+
 export function reconcileQuote(previous, incoming) {
   if (!incoming) return previous
   if (!previous || previous.provider !== incoming.provider ||

@@ -1,5 +1,24 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { taiwanSession, twRefreshInterval } from '../utils/twMarket'
+
+// Re-evaluate persisted prices at Taipei midnight and when returning to the app.
+export function useTwQuoteDay() {
+  const [day, setDay] = useState(() => taiwanSession().date)
+  useEffect(() => {
+    const update = () => setDay(taiwanSession().date)
+    const timer = setInterval(update, 20_000)
+    document.addEventListener('visibilitychange', update)
+    window.addEventListener('pageshow', update)
+    window.addEventListener('focus', update)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+      window.removeEventListener('pageshow', update)
+      window.removeEventListener('focus', update)
+    }
+  }, [])
+  return day
+}
 
 export function useTwAutoRefresh(callback, symbolsKey, enabled = true) {
   const callbackRef = useRef(callback)

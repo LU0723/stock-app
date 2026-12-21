@@ -1,11 +1,52 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createTwQuoteClient, taiwanSession, quoteStatus, twRefreshInterval } from '../src/utils/twMarket.js'
+import { clearStaleTwQuote, isCurrentTwQuote } from '../src/utils/twQuote.js'
 
 const start = Date.parse('2026-12-02T10:00:00+08:00')
 const quote = (symbol, time = start) => ({ symbol, provider: 'twse', price: 100,
   fetchedAt: time, quoteTime: time, tradeTime: time - 120_000, priceSource: 'trade' })
 const ok = quotes => ({ ok: true, json: async () => ({ quotes }) })
+
+test('Taipei day filtering preserves holdings but removes stale and unknown prices', () => {
+  const nextDay = Date.parse('2026-12-03T00:00:00+08:00')
+  const holding = { ...quote('2330'), shares: 1000, avgCost: 80, changes: [{ shares: 1000 }] }
+  assert.equal(clearStaleTwQuote(holding, start), holding)
+  const blank = clearStaleTwQuote(holding, nextDay)
+  assert.equal(blank.price, 0)
+  assert.equal(blank.yesterdayClose, 0)
+  assert.equal(blank.shares, 1000)
+  assert.equal(blank.avgCost, 80)
+  assert.deepEqual(blank.changes, holding.changes)
+  assert.equal(clearStaleTwQuote({ price: 100 }, start).price, 0)
+  assert.equal(isCurrentTwQuote({ ...quote('2330'), priceSource: 'previousClose', priceTime: null }, start), false)
+  assert.equal(isCurrentTwQuote({ ...quote('2330'), tradeTime: start - 86400000 }, start), false)
+})
+
+test('reopened and in-memory index cannot display or reuse yesterday even with a new fetchedAt', async () => {
+  let time = start, calls = 0
+  const saved = JSON.stringify({ ...quote('t00'), fetchedAt: start + 86400000 })
+  const client = createTwQuoteClient({ now: () => time, storage: () => ({ getItem: () => saved }),
+    fetchImpl: async () => { calls++; return ok({ t00: quote('t00', time) }) } })
+  await client.fetchQuotes(['t00'])
+  time = start + 86400000
+  assert.equal(client.cachedIndex(), null)
+  await client.fetchQuotes(['t00'])
+  assert.equal(calls, 2)
+  assert.equal(client.cachedIndex().quoteTime, time)
+})
+
+test('freshly downloaded old-day and previous-close prices stay blank', async () => {
+  for (const stale of [quote('2330', start - 86400000), { ...quote('2330'), priceSource: 'previousClose' }]) {
+    const client = createTwQuoteClient({ now: () => start, storage: () => null,
+      fetchImpl: async () => ok({ '2330': { ...stale, fetchedAt: start } }) })
+    await assert.rejects(client.fetchQuotes(['2330']), error => {
+      assert.match(error.message, /尚無當日行情/)
+      assert.deepEqual(error.quotes, {})
+      return true
+    })
+  }
+})
 
 test('Taipei session boundaries ignore host timezone and weekends', () => {
   for (const [time, active] of [['2026-12-02T08:29:59+08:00', false], ['2026-12-02T08:30:00+08:00', true],

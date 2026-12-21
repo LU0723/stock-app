@@ -12,6 +12,60 @@ const start = Date.parse('2026-12-07T10:00:00+08:00')
 const item = (c, time = start) => ({ c, n: '測試', z: '105', y: '100', d: '20261207', t: '09:59:58', tlong: String(time) })
 const ok = items => ({ ok: true, json: async () => ({ rtcode: '0000', msgArray: items }) })
 
+test('diagnostics distinguish refusal, throttling, timeout, server and format errors', async () => {
+  const cases = [
+    [async () => ({ ok: false, status: 403 }), 'access_denied', 403],
+    [async () => ({ ok: false, status: 429 }), 'rate_limited', 429],
+    [async () => { throw Object.assign(Error('timeout'), { name: 'TimeoutError' }) }, 'timeout', null],
+    [async () => ({ ok: false, status: 503 }), 'upstream_http', 503],
+    [async () => ({ ok: true, json: async () => { throw new SyntaxError('html') } }), 'invalid_json', null],
+    [async () => ({ ok: true, json: async () => ({ rtcode: '9999' }) }), 'invalid_response', null],
+  ]
+  for (const [fetchImpl, code, status] of cases) {
+    const handler = createStockHandler({ now: () => start, fetchImpl })
+    const res = response()
+    await handler(request('2330'), res)
+    assert.equal(res.body.diagnostics['2330'].code, code)
+    assert.equal(res.body.diagnostics['2330'].status, status)
+    assert.deepEqual(res.body.quotes, {})
+    assert.equal(res.headers['Vercel-CDN-Cache-Control'], 'no-store')
+  }
+})
+
+test('403 cooldown preserves its diagnosis and avoids repeated upstream requests', async () => {
+  let calls = 0, time = start
+  const handler = createStockHandler({ now: () => time, fetchImpl: async () => { calls++; return { ok: false, status: 403 } } })
+  await handler(request('2330'), response())
+  time += 30000
+  const retry = response()
+  await handler(request('0050'), retry)
+  assert.equal(calls, 1)
+  assert.equal(retry.body.diagnostics['0050'].code, 'access_denied')
+  assert.equal(retry.body.retryAfterSeconds, 30)
+  time += 30001
+  await handler(request('0050'), response())
+  assert.equal(calls, 2)
+})
+
+test('backend drops yesterday on day rollover even when the source or request fails', async () => {
+  let time = start, fail = false
+  const handler = createStockHandler({ now: () => time, fetchImpl: async () => {
+    if (fail) throw Error('offline')
+    return ok([item('2330')])
+  } })
+  await handler(request('2330'), response())
+  time += 86400000
+  const stale = response()
+  await handler(request('2330'), stale)
+  assert.deepEqual(stale.body.quotes, {})
+  assert.equal(stale.body.diagnostics['2330'].code, 'no_today_quote')
+  fail = true
+  const offline = response()
+  await handler(request('2330'), offline)
+  assert.deepEqual(offline.body.quotes, {})
+  assert.equal(offline.body.diagnostics['2330'].code, 'network_error')
+})
+
 test('keyless batches include both markets, with an independent index and request coalescing', async () => {
   const calls = []
   let time = start, release
