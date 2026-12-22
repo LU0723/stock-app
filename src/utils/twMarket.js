@@ -1,4 +1,5 @@
 import { reconcileQuote, isCurrentTwQuote } from './twQuote.js'
+import { TW_CLIENT_TIMEOUT_MS } from './twRequest.js'
 
 export function taiwanSession(now = Date.now()) {
   const date = new Date(now + 8 * 60 * 60 * 1000)
@@ -73,7 +74,7 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
       const batch = needed.slice(i, i + 30)
       const request = (async () => {
         const res = await fetchImpl(`/api/stock?symbols=${encodeURIComponent([...batch].sort().join(','))}${force ? '&fresh=1' : ''}`, {
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(TW_CLIENT_TIMEOUT_MS),
         })
         const data = await res.json()
         if (data.retryAfterSeconds || res.status === 429) retryAt = now() + (data.retryAfterSeconds || 60) * 1000

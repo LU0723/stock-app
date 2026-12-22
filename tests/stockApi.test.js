@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createStockHandler } from '../api/stock.js'
 import { parseMisQuote } from '../src/utils/twQuote.js'
+import { TWSE_REQUEST_TIMEOUT_MS, TW_CLIENT_TIMEOUT_MS } from '../src/utils/twRequest.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { readFileSync } from 'node:fs'
 
 function response() {
   return { code: 200, headers: {}, setHeader(k, v) { this.headers[k] = v },
@@ -11,6 +14,28 @@ const request = symbols => ({ method: 'GET', query: { symbols } })
 const start = Date.parse('2026-12-07T10:00:00+08:00')
 const item = (c, time = start) => ({ c, n: '測試', z: '105', y: '100', d: '20261207', t: '09:59:58', tlong: String(time) })
 const ok = items => ({ ok: true, json: async () => ({ rtcode: '0000', msgArray: items }) })
+
+test('a valid opening-session response after the old five-second deadline is accepted', async () => {
+  let sourceSignal
+  const handler = createStockHandler({ now: () => start, fetchImpl: async (_, options) => {
+    sourceSignal = options.signal
+    await delay(5200, undefined, { signal: sourceSignal })
+    return ok([item('2330'), item('2891'), item('6535')])
+  } })
+  const res = response()
+  await handler(request('2330,2891,6535'), res)
+  assert.equal(sourceSignal.aborted, false)
+  assert.equal(res.code, 200)
+  assert.deepEqual(Object.keys(res.body.quotes).sort(), ['2330', '2891', '6535'])
+  assert.deepEqual(res.body.errors, {})
+})
+
+test('timeout budgets leave room for upstream work and deployment overhead', () => {
+  const config = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url)))
+  assert.ok(TWSE_REQUEST_TIMEOUT_MS > 10_000)
+  assert.ok(TW_CLIENT_TIMEOUT_MS >= TWSE_REQUEST_TIMEOUT_MS + 5000)
+  assert.ok(config.functions['api/stock.js'].maxDuration * 1000 > TW_CLIENT_TIMEOUT_MS)
+})
 
 test('diagnostics distinguish refusal, throttling, timeout, server and format errors', async () => {
   const cases = [

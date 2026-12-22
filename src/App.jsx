@@ -1259,7 +1259,7 @@ function WatchlistPage() {
       </div>
 
       <p className="px-4 py-1 text-[10px] text-gray-500">盤中每 {twRefreshInterval() / 1000} 秒更新目前分類 · 回到 App 自動查價</p>
-      {fetchError && <p role="status" className="mx-4 my-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">{fetchError}；保留上次資料</p>}
+      {fetchError && <p role="status" className="mx-4 my-2 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">{fetchError}</p>}
 
       {/* 加權指數列（格式同自選股列） */}
       <div className="border-b border-gray-100">

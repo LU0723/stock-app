@@ -1,4 +1,5 @@
 import { parseMisQuote, reconcileQuote, isCurrentTwQuote } from '../src/utils/twQuote.js'
+import { TWSE_REQUEST_TIMEOUT_MS } from '../src/utils/twRequest.js'
 
 const ENDPOINT = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
 const CACHE_MS = 5_000
@@ -7,7 +8,7 @@ function describeFailure(error) {
   const status = error.status ?? null
   if (status === 429) return { code: 'rate_limited', status, message: '證交所限制查詢頻率（HTTP 429），稍後重試' }
   if (status === 403) return { code: 'access_denied', status, message: '證交所拒絕存取（HTTP 403），稍後重試' }
-  if (error.name === 'TimeoutError' || error.name === 'AbortError') return { code: 'timeout', status, message: '證交所行情請求逾時（5 秒），稍後重試' }
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return { code: 'timeout', status, message: `證交所行情請求逾時（${TWSE_REQUEST_TIMEOUT_MS / 1000} 秒），稍後重試` }
   if (status) return { code: 'upstream_http', status, message: `證交所行情服務回應錯誤（HTTP ${status}）` }
   if (error.message === 'invalid_response') return { code: 'invalid_response', status, rtcode: error.rtcode ?? null, message: '證交所回傳非預期行情格式或狀態' }
   if (error instanceof SyntaxError) return { code: 'invalid_json', status, message: '證交所回傳非 JSON 行情資料，無法判定是否拒絕存取' }
@@ -27,6 +28,8 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     if (!needed.length) return
     const requestKey = [...needed].sort().join(',')
     if (pending.has(requestKey)) return pending.get(requestKey)
+    const startedAt = now()
+    let phase = 'connect'
     const request = (async () => {
       if (now() < cooldownUntil) throw cooldownError
       const channels = needed.flatMap(s => s === 't00' ? ['tse_t00.tw'] : [`tse_${s}.tw`, `otc_${s}.tw`])
@@ -37,8 +40,9 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       url.searchParams.set('_', String(now()))
       const response = await fetchImpl(url.toString(), {
         headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-        signal: AbortSignal.timeout(5000), cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.timeout(TWSE_REQUEST_TIMEOUT_MS), cache: 'no-store', redirect: 'error',
       })
+      phase = 'response'
       if (!response.ok) {
         throw Object.assign(new Error('upstream'), { status: response.status })
       }
@@ -62,7 +66,8 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
         cooldownUntil = now() + 60_000
         cooldownError = error
       }
-      console.warn('twse_quote_failure', { ...describeFailure(error), at: new Date(now()).toISOString(), symbols: needed })
+      console.warn('twse_quote_failure', { ...describeFailure(error), at: new Date(now()).toISOString(),
+        elapsedMs: now() - startedAt, phase, symbols: needed })
       throw error
     } finally { pending.delete(requestKey) }
   }
