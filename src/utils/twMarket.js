@@ -161,12 +161,19 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
       }
       // The index has its own lane; a large watchlist must not delay it.
       const request = batch[0] === 't00' ? read() : scheduleStock(read, background, batch)
-      for (const symbol of batch) pending.set(symbol, request.then(data => {
-        const quote = data.quotes?.[symbol]
-        if (!quote || quote.symbol !== symbol || !Number.isFinite(quote.price) || quote.price <= 0) throw new Error(data.errors?.[symbol] || `${symbol} 無行情資料`)
-        if (data.errors?.[symbol]) throw Object.assign(new Error(data.errors[symbol]), { quote })
-        return quote
-      }))
+      for (const symbol of batch) {
+        const task = request.then(data => {
+          const quote = data.quotes?.[symbol]
+          if (!quote || quote.symbol !== symbol || !Number.isFinite(quote.price) || quote.price <= 0) throw new Error(data.errors?.[symbol] || `${symbol} 無行情資料`)
+          if (data.errors?.[symbol]) throw Object.assign(new Error(data.errors[symbol]), { quote })
+          return quote
+        })
+        pending.set(symbol, task)
+        // Coalesce only work that is still running. An already-failed batch
+        // must not be replayed while unrelated preload batches are pending.
+        const release = () => { if (pending.get(symbol) === task) pending.delete(symbol) }
+        task.then(release, release)
+      }
     }
     const waiting = symbols.map(s => pending.get(s))
     const progress = {}

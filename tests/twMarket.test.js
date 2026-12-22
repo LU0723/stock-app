@@ -156,6 +156,39 @@ test('failed network request is released so later retries can recover', async ()
   assert.equal((await client.fetchQuotes(['2330']))['2330'].price, 100)
 })
 
+test('a failed preload batch releases its symbols before unrelated background batches finish', async () => {
+  const gates = []
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async url => {
+    const symbols = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    return new Promise(resolve => gates.push({ symbols, resolve }))
+  } })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const success = gate => ok(Object.fromEntries(gate.symbols.map(symbol => [symbol, quote(symbol)])))
+  const background = client.fetchQuotes(Array.from({ length: 40 }, (_, i) => String(1000 + i)), false,
+    { background: true }).catch(error => error)
+  await flush()
+  gates[0].resolve({ ok: false, status: 502, json: async () => ({
+    errors: Object.fromEntries(gates[0].symbols.map(symbol => [symbol, '舊請求逾時'])),
+  }) })
+  await flush()
+  let outcome = null
+  const foreground = client.fetchQuotes(['1000']).then(
+    quotes => { outcome = { quotes } }, error => { outcome = { error: error.message } })
+  await flush()
+  const repeatedOldFailure = outcome?.error === '舊請求逾時'
+  gates[1].resolve(success(gates[1]))
+  await flush()
+  const retry = gates.slice(3).find(gate => gate.symbols.includes('1000'))
+  for (let i = 2; i < gates.length; i++) {
+    gates[i].resolve(success(gates[i]))
+    await flush()
+  }
+  await Promise.all([background, foreground])
+  assert.equal(repeatedOldFailure, false, 'foreground reused an already-rejected request instead of retrying')
+  assert.ok(retry, 'a new foreground query must be sent before the background finishes')
+  assert.equal(outcome.quotes['1000'].price, 100)
+})
+
 test('switching to a prefetched category reuses quotes while the next refresh still updates them', async () => {
   let time = start
   const batches = []

@@ -1067,7 +1067,7 @@ function WatchlistPage() {
   const [isFetching,   setIsFetching]   = useState(false)
   const [lastUpdated,  setLastUpdated]  = useState('--')
   const [fetchError, setFetchError] = useState(null)
-  const refreshCount = useRef(0)
+  const refreshVersion = useRef(0)
   const preloadedSymbols = useRef('')
   const [sortLocked,   setSortLocked]   = useState(loadSortLocked)
   const [renamingKey,  setRenamingKey]  = useState(null)
@@ -1183,7 +1183,8 @@ function WatchlistPage() {
   )
 
   async function refreshWatchlist(currentMap, force = false) {
-    refreshCount.current += 1
+    const version = ++refreshVersion.current
+    const isCurrent = () => version === refreshVersion.current && activeTab === activeTabRef.current
     setIsFetching(true)
     setFetchError(null)
     const errors = []
@@ -1197,7 +1198,7 @@ function WatchlistPage() {
         return next
       })
       const oldest = oldestTwQuote(symbols.map(symbol => map[symbol]).filter(Boolean))
-      if (oldest) setLastUpdated(quoteTimeText(oldest.quoteTime))
+      if (oldest && isCurrent()) setLastUpdated(quoteTimeText(oldest.quoteTime))
     }
     // Index paints independently, without waiting for the stock batch.
     await Promise.all([
@@ -1215,9 +1216,11 @@ function WatchlistPage() {
         }
       })(),
     ])
+    // Shared requests may finish after a category switch or a newer refresh.
+    // Keep their usable quotes, but only the current request owns status UI.
+    if (!isCurrent()) return
     setFetchError(errors.length ? [...new Set(errors)].join('；') : null)
-    refreshCount.current -= 1
-    setIsFetching(refreshCount.current > 0)
+    setIsFetching(false)
     // Warm the other categories only after the visible category is ready.
     // Do not keep its spinner waiting for background data.
     const allSymbols = [...new Set(WATCH_KEYS.flatMap(key =>
@@ -1232,7 +1235,7 @@ function WatchlistPage() {
     }
   }
 
-  const visibleSymbolsKey = [...new Set(['t00', ...list.map(i => i.symbol)])].sort().join(',')
+  const visibleSymbolsKey = `${activeTab}:${[...new Set(['t00', ...list.map(i => i.symbol)])].sort().join(',')}`
   useTwAutoRefresh(() => refreshWatchlist(watchlistMap), visibleSymbolsKey)
 
   function addItem(item) {
