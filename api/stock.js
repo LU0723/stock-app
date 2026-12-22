@@ -1,5 +1,6 @@
 import { parseMisQuote, reconcileQuote, isCurrentTwQuote } from '../src/utils/twQuote.js'
 import { TWSE_REQUEST_TIMEOUT_MS } from '../src/utils/twRequest.js'
+import { observeMisRequest, misRuntime } from '../server/misTrace.js'
 
 const ENDPOINT = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
 const CACHE_MS = 10_000
@@ -26,10 +27,11 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       if (cache.has(symbol) && !isCurrentTwQuote(cache.get(symbol), now())) cache.delete(symbol)
     }
     const needed = symbols.filter(s => force || !cache.has(s) || now() - cache.get(s).fetchedAt >= CACHE_MS)
-    if (!needed.length) return
+    if (!needed.length) return { cacheHit: true, samples: [] }
     const requestKey = [...needed].sort().join(',')
     if (pending.has(requestKey)) return pending.get(requestKey)
     const startedAt = now()
+    const samples = []
     let phase = 'connect'
     const request = (async () => {
       if (now() < cooldownUntil) throw cooldownError
@@ -43,16 +45,21 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
         url.searchParams.set('ex_ch', channels.join('|'))
         url.searchParams.set('json', '1')
         url.searchParams.set('delay', '0')
-        const response = await fetchImpl(url.toString(), {
-          headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-          signal, cache: 'no-store', redirect: 'error',
-        })
-        phase = 'response'
-        if (!response.ok) {
-          throw Object.assign(new Error('upstream'), { status: response.status })
-        }
-        const data = await response.json()
-        if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw Object.assign(new Error('invalid_response'), { rtcode: data.rtcode })
+        const data = await observeMisRequest(async mark => {
+          const response = await fetchImpl(url.toString(), {
+            headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+            signal, cache: 'no-store', redirect: 'error',
+          })
+          mark('fetchHeadersMs')
+          phase = 'response'
+          if (!response.ok) {
+            throw Object.assign(new Error('upstream'), { status: response.status })
+          }
+          const data = await response.json()
+          mark('bodyMs')
+          if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw Object.assign(new Error('invalid_response'), { rtcode: data.rtcode })
+          return data
+        }, samples)
         const fetchedAt = now()
         const found = new Set()
         for (const item of data.msgArray) {
@@ -75,15 +82,17 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       if (missingRoutes.length) await readSource(missingRoutes, true)
       while (cache.size > 300) cache.delete(cache.keys().next().value)
       while (markets.size > 300) markets.delete(markets.keys().next().value)
+      return { cacheHit: false, samples }
     })()
     pending.set(requestKey, request)
-    try { await request } catch (error) {
+    try { return await request } catch (error) {
       if ((error.status === 429 || error.status === 403) && now() >= cooldownUntil) {
         cooldownUntil = now() + 60_000
         cooldownError = error
       }
       console.warn('twse_quote_failure', { ...describeFailure(error), at: new Date(now()).toISOString(),
-        elapsedMs: now() - startedAt, phase, symbols: needed })
+        elapsedMs: now() - startedAt, phase, symbols: needed, runtime: misRuntime(), transport: samples })
+      error.transportSamples = samples
       throw error
     } finally { pending.delete(requestKey) }
   }
@@ -115,6 +124,7 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     }
     const groups = [symbols.filter(s => s === 't00'), symbols.filter(s => s !== 't00')].filter(g => g.length)
     const force = req.query?.fresh === '1'
+    const trace = req.query?.trace === '1'
     const results = await Promise.allSettled(groups.map(group => readBatch(group, force, hints)))
     res.setHeader('Server-Timing', `quotes;dur=${(performance.now() - startedAt).toFixed(1)}`)
     const limited = results.some(r => r.status === 'rejected' && r.reason.status === 429)
@@ -134,11 +144,14 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       }
     })
     if (limited) res.setHeader('Retry-After', '60')
-    if (!force && Object.keys(quotes).length === symbols.length && !Object.keys(errors).length) {
+    if (!force && !trace && Object.keys(quotes).length === symbols.length && !Object.keys(errors).length) {
       res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=5, stale-while-revalidate=15')
     }
     return res.status(Object.keys(quotes).length ? 200 : limited ? 429 : 502)
-      .json({ quotes, errors, diagnostics, retryAfterSeconds: now() < cooldownUntil ? Math.ceil((cooldownUntil - now()) / 1000) : 0 })
+      .json({ quotes, errors, diagnostics, retryAfterSeconds: now() < cooldownUntil ? Math.ceil((cooldownUntil - now()) / 1000) : 0,
+        ...(trace ? { telemetry: { runtime: misRuntime(), groups: groups.map((symbols, i) => ({ symbols,
+          ...(results[i].status === 'fulfilled' ? results[i].value
+            : { samples: results[i].reason.transportSamples ?? [] }) })) } } : {}) })
   }
 }
 

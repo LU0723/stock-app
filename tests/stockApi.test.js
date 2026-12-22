@@ -37,6 +37,26 @@ test('timeout budgets leave room for upstream work and deployment overhead', () 
   assert.ok(config.functions['api/stock.js'].maxDuration * 1000 > TW_CLIENT_TIMEOUT_MS)
 })
 
+test('trace mode reports source phases without changing requests, timeout signals or cache reuse', async () => {
+  let calls = 0
+  const handler = createStockHandler({ now: () => start, fetchImpl: async (_, options) => {
+    calls++
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.signal.aborted, false)
+    return ok([item('2330')])
+  } })
+  const first = response()
+  await handler({ method: 'GET', query: { symbols: '2330', trace: '1' } }, first)
+  assert.equal(first.body.telemetry.groups[0].samples[0].stage, 'complete')
+  assert.equal(first.headers['Vercel-CDN-Cache-Control'], 'no-store')
+  const cached = response()
+  await handler({ method: 'GET', query: { symbols: '2330', trace: '1' } }, cached)
+  assert.equal(calls, 1)
+  assert.equal(cached.body.telemetry.groups[0].cacheHit, true)
+  assert.deepEqual(cached.body.telemetry.groups[0].samples, [])
+})
+
 test('diagnostics distinguish refusal, throttling, timeout, server and format errors', async () => {
   const cases = [
     [async () => ({ ok: false, status: 403 }), 'access_denied', 403],

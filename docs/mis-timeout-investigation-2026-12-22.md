@@ -69,3 +69,19 @@
 ## 尚未證明的部分
 
 第一次真正來源逾時仍可能發生；這兩個前端修正處理的是失敗如何被重複利用及錯誤狀態如何串到其他分類。沒有證交所服務端紀錄與改版前歷史監測，不能再進一步斷言來源負載、路由或限流機制是哪一個造成所有慢回應。
+
+## 正式環境分階段量測
+
+既有 `phase: connect` 只表示 `fetch()` 尚未返回，不能分辨 DNS、TCP、TLS、連線池排隊與等待回應。
+
+因此使用 Node 內建 `diagnostics_channel` 與 `AsyncLocalStorage`，依 Undici 的同一 request 物件關聯 `create`、`sendHeaders`、`headers`、`trailers` 與 `error`。不替換 fetch、dispatcher、來源標頭或 AbortSignal，也不增加重試。
+
+- `createdMs`：Node 建立該 HTTP 請求。
+- `sentMs`：已將該請求寫入 socket；若後續直到逾時都沒有 `headersMs`，等待發生在送出請求之後，不能再歸因於本機前端佇列。
+- `headersMs`：收到 HTTP 回應標頭。
+- `bodyMs`：JSON 內容讀取完成。
+- `activeAtStart`／`peakActive`：同一函式 instance 內的上游觀測數，不代表整個 Vercel 或所有使用者的總數。
+
+失敗紀錄附加上述量測。`trace=1` 僅讓同一 `/api/stock` 回應帶回診斷，該回應不寫入 CDN；原有後端快取與 `fresh=1` 規則不變。不記錄 Cookie、授權標頭、客戶端 IP 或回應內容。
+
+資料解讀限制：`before_request_sent` 仍不能細分 DNS／TCP／TLS；`waiting_response_headers` 也不能單獨區分對端處理慢與送出後網路問題。未收到 Undici 事件會明確標為 `transport_unobserved`。

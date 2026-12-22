@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict'
+import { channel } from 'node:diagnostics_channel'
+import test from 'node:test'
+import { observeMisRequest } from '../server/misTrace.js'
+
+const request = () => ({ origin: 'https://mis.twse.com.tw' })
+const emit = (name, event) => channel(name).publish(event)
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('a request sent before timeout is classified separately from a request not yet sent', async () => {
+  for (const sent of [true, false]) {
+    const samples = []
+    await assert.rejects(observeMisRequest(async () => {
+      const req = request()
+      emit('undici:request:create', { request: req })
+      if (sent) emit('undici:client:sendHeaders', { request: req })
+      throw Object.assign(new Error('timeout'), { name: 'TimeoutError' })
+    }, samples), /timeout/)
+    assert.equal(samples.length, 1)
+    assert.equal(samples[0].stage, sent ? 'waiting_response_headers' : 'before_request_sent')
+    assert.equal(samples[0].headersMs, undefined)
+    assert.equal(typeof samples[0].createdMs, 'number')
+  }
+})
+
+test('diagnostic events stay associated with the right request under concurrent fetches', async () => {
+  const first = [], second = []
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const pending = observeMisRequest(async mark => {
+    const req = request()
+    emit('undici:request:create', { request: req })
+    await gate
+    emit('undici:client:sendHeaders', { request: req })
+    emit('undici:request:headers', { request: req, response: { statusCode: 200 } })
+    mark('bodyMs')
+    return 7
+  }, first)
+  await tick()
+  await observeMisRequest(async () => {
+    const req = request()
+    emit('undici:request:create', { request: req })
+  }, second)
+  release()
+  assert.equal(await pending, 7)
+  assert.equal(first[0].stage, 'complete')
+  assert.equal(first[0].peakActive, 2)
+  assert.equal(second[0].stage, 'before_request_sent')
+  assert.equal(second[0].sentMs, undefined)
+})
+
+test('unrelated requests and malformed diagnostic events do not affect trace or fetch outcome', async () => {
+  const samples = []
+  assert.equal(await observeMisRequest(async mark => {
+    emit('undici:request:create', { request: { origin: 'https://unrelated.example' } })
+    emit('undici:request:create', {})
+    mark('fetchHeadersMs')
+    mark('bodyMs')
+    return 'unchanged'
+  }, samples), 'unchanged')
+  assert.equal(samples[0].createdMs, undefined)
+  assert.equal(samples[0].stage, 'complete')
+})
