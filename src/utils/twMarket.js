@@ -62,7 +62,7 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
     const symbols = [...new Set(input)]
     if (!symbols.length) return {}
     cachedIndex()
-    const ttl = taiwanSession(now()).active ? 5_000 : 5 * 60_000
+    const ttl = taiwanSession(now()).active ? 20_000 : 5 * 60_000
     const needed = symbols.filter(s => {
       const q = cache.get(s)
       return !pending.has(s) && (force || !q || now() - q.fetchedAt >= ttl)

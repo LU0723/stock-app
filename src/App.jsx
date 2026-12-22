@@ -1068,6 +1068,7 @@ function WatchlistPage() {
   const [lastUpdated,  setLastUpdated]  = useState('--')
   const [fetchError, setFetchError] = useState(null)
   const refreshCount = useRef(0)
+  const preloadedSymbols = useRef('')
   const [sortLocked,   setSortLocked]   = useState(loadSortLocked)
   const [renamingKey,  setRenamingKey]  = useState(null)
   const [renameInput,  setRenameInput]  = useState('')
@@ -1195,7 +1196,7 @@ function WatchlistPage() {
         saveWatchlist(next)
         return next
       })
-      const oldest = oldestTwQuote(Object.values(map))
+      const oldest = oldestTwQuote(symbols.map(symbol => map[symbol]).filter(Boolean))
       if (oldest) setLastUpdated(quoteTimeText(oldest.quoteTime))
     }
     // Index paints independently, without waiting for the stock batch.
@@ -1217,6 +1218,18 @@ function WatchlistPage() {
     setFetchError(errors.length ? [...new Set(errors)].join('；') : null)
     refreshCount.current -= 1
     setIsFetching(refreshCount.current > 0)
+    // Warm the other categories only after the visible category is ready.
+    // Do not keep its spinner waiting for background data.
+    const allSymbols = [...new Set(WATCH_KEYS.flatMap(key =>
+      (currentMap[key]?.items ?? []).map(item => item.symbol)))].sort()
+    const preloadKey = `${quoteDay}:${allSymbols.join(',')}`
+    if (!errors.length && preloadedSymbols.current !== preloadKey) {
+      preloadedSymbols.current = preloadKey
+      const otherSymbols = allSymbols.filter(symbol => !symbols.includes(symbol))
+      fetchStockMapCached(otherSymbols).then(applyMap).catch(() => {
+        if (preloadedSymbols.current === preloadKey) preloadedSymbols.current = ''
+      })
+    }
   }
 
   const visibleSymbolsKey = [...new Set(['t00', ...list.map(i => i.symbol)])].sort().join(',')

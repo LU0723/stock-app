@@ -115,9 +115,30 @@ test('keyless batches include both markets, with an independent index and reques
   assert.equal(a.headers['Cache-Control'], 'private, no-store')
   await handler(request('2330'), response())
   assert.equal(calls.length, 2)
-  time += 5001
+  time += 10001
   await handler(request('2330'), response())
   assert.equal(calls.length, 3)
+})
+
+test('stable upstream URLs and short backend reuse avoid new source work on navigation', async () => {
+  let time = start
+  const urls = []
+  const handler = createStockHandler({ now: () => time, fetchImpl: async url => {
+    urls.push(url)
+    return ok([item('2330', time)])
+  } })
+  const first = response()
+  await handler(request('2330'), first)
+  time += 6000
+  await handler(request('2330'), response())
+  assert.equal(urls.length, 1)
+  time += 5000
+  const second = response()
+  await handler(request('2330'), second)
+  assert.equal(urls.length, 2)
+  assert.equal(urls[0], urls[1])
+  assert.equal(new URL(urls[0]).searchParams.has('_'), false)
+  assert.match(second.headers['Server-Timing'], /^quotes;dur=/)
 })
 
 test('partial index failure preserves stocks and respects upstream cooldown', async () => {
@@ -254,7 +275,7 @@ test('manual refresh bypasses warm memory and edge cache, ordinary success permi
   const handler = createStockHandler({ now: () => start, fetchImpl: async () => { calls++; return ok([item('2330')]) } })
   const regular = response()
   await handler(request('2330'), regular)
-  assert.equal(regular.headers['Vercel-CDN-Cache-Control'], 'public, s-maxage=5, stale-while-revalidate=30')
+  assert.equal(regular.headers['Vercel-CDN-Cache-Control'], 'public, s-maxage=5, stale-while-revalidate=15')
   await handler(request('2330'), response())
   assert.equal(calls, 1)
   const manual = response()
@@ -286,7 +307,7 @@ test('backend cache accepts newer source updates without regressing the known ex
   } })
   const first = response()
   await handler(request('2330'), first)
-  time += 5001
+  time += 10001
   const second = response()
   await handler(request('2330'), second)
   assert.equal(second.body.quotes['2330'].quoteTime, time)

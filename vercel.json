@@ -1,6 +1,7 @@
 {
   "functions": {
     "api/stock.js": {
+      "regions": ["hnd1"],
       "maxDuration": 30
     }
   }

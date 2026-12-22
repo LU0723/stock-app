@@ -82,7 +82,7 @@ test('startup index coalesces and persists, expires in session, and forced refre
   assert.equal(JSON.parse(saved).symbol, 't00')
   await client.fetchQuotes(['t00'])
   assert.equal(calls, 1)
-  time += 5_001
+  time += 20_001
   await client.fetchQuotes(['t00'])
   assert.equal(calls, 2)
   await client.fetchQuotes(['t00'], true)
@@ -124,6 +124,24 @@ test('failed network request is released so later retries can recover', async ()
   } })
   await assert.rejects(client.fetchQuotes(['2330']), /offline/)
   assert.equal((await client.fetchQuotes(['2330']))['2330'].price, 100)
+})
+
+test('switching to a prefetched category reuses quotes while the next refresh still updates them', async () => {
+  let time = start
+  const batches = []
+  const client = createTwQuoteClient({ now: () => time, storage: () => null, fetchImpl: async url => {
+    const symbols = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    batches.push(symbols)
+    return ok(Object.fromEntries(symbols.map(symbol => [symbol, quote(symbol, time)])))
+  } })
+  await client.fetchQuotes(['2330'])
+  await client.fetchQuotes(['0050', '2891'])
+  time += 8000
+  assert.equal((await client.fetchQuotes(['0050']))['0050'].price, 100)
+  assert.equal(batches.length, 2)
+  time += 12001
+  assert.equal((await client.fetchQuotes(['0050']))['0050'].quoteTime, time)
+  assert.equal(batches.length, 3)
 })
 
 test('a slow stock request cannot delay the independent index request', async () => {
@@ -174,7 +192,7 @@ test('a late edge response cannot overwrite a newer manual refresh', async () =>
     return ok({ '2330': calls === 1 ? quote('2330', start) : { ...quote('2330', start - 1000), price: 90 } })
   } })
   await client.fetchQuotes(['2330'], true)
-  time += 5001
+  time += 20001
   assert.equal((await client.fetchQuotes(['2330']))['2330'].price, 100)
 })
 
@@ -186,7 +204,7 @@ test('client cache keeps the latest known trade when source updates include an o
       : { ...quote('2330', time), price: 90, lastPrice: 90, tradeTime: start - 180000 } })
   } })
   await client.fetchQuotes(['2330'])
-  time += 5001
+  time += 20001
   const q = (await client.fetchQuotes(['2330']))['2330']
   assert.equal(q.quoteTime, time)
   assert.equal(q.tradeTime, start - 120000)

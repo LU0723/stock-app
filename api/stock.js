@@ -2,7 +2,7 @@ import { parseMisQuote, reconcileQuote, isCurrentTwQuote } from '../src/utils/tw
 import { TWSE_REQUEST_TIMEOUT_MS } from '../src/utils/twRequest.js'
 
 const ENDPOINT = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp'
-const CACHE_MS = 5_000
+const CACHE_MS = 10_000
 
 function describeFailure(error) {
   const status = error.status ?? null
@@ -37,7 +37,6 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       url.searchParams.set('ex_ch', channels.join('|'))
       url.searchParams.set('json', '1')
       url.searchParams.set('delay', '0')
-      url.searchParams.set('_', String(now()))
       const response = await fetchImpl(url.toString(), {
         headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
         signal: AbortSignal.timeout(TWSE_REQUEST_TIMEOUT_MS), cache: 'no-store', redirect: 'error',
@@ -72,6 +71,7 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     } finally { pending.delete(requestKey) }
   }
   return async function handler(req, res) {
+    const startedAt = performance.now()
     res.setHeader('Cache-Control', 'private, no-store')
     res.setHeader('Vercel-CDN-Cache-Control', 'no-store')
     if (req.method && req.method !== 'GET') {
@@ -88,6 +88,7 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     const groups = [symbols.filter(s => s === 't00'), symbols.filter(s => s !== 't00')].filter(g => g.length)
     const force = req.query?.fresh === '1'
     const results = await Promise.allSettled(groups.map(group => readBatch(group, force)))
+    res.setHeader('Server-Timing', `quotes;dur=${(performance.now() - startedAt).toFixed(1)}`)
     const limited = results.some(r => r.status === 'rejected' && r.reason.status === 429)
     const quotes = {}, errors = {}, diagnostics = {}
     groups.forEach((group, i) => {
@@ -106,7 +107,7 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     })
     if (limited) res.setHeader('Retry-After', '60')
     if (!force && Object.keys(quotes).length === symbols.length && !Object.keys(errors).length) {
-      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=5, stale-while-revalidate=30')
+      res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=5, stale-while-revalidate=15')
     }
     return res.status(Object.keys(quotes).length ? 200 : limited ? 429 : 502)
       .json({ quotes, errors, diagnostics, retryAfterSeconds: now() < cooldownUntil ? Math.ceil((cooldownUntil - now()) / 1000) : 0 })
