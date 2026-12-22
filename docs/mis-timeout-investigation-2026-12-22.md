@@ -82,6 +82,8 @@
 - `bodyMs`：JSON 內容讀取完成。
 - `activeAtStart`／`peakActive`：同一函式 instance 內的上游觀測數，不代表整個 Vercel 或所有使用者的總數。
 
-失敗紀錄附加上述量測。`trace=1` 僅讓同一 `/api/stock` 回應帶回診斷，該回應不寫入 CDN；原有後端快取與 `fresh=1` 規則不變。不記錄 Cookie、授權標頭、客戶端 IP 或回應內容。
+失敗紀錄附加上述量測。`trace=1` 僅讓同一 `/api/stock` 回應帶回診斷，該回應不寫入 CDN；原有後端快取與 `fresh=1` 規則不變。不記錄 Cookie、授權標頭或客戶端 IP。診斷模式若遇到非 JSON，額外保留內容型別、長度及前 220 字元，以辨認回應種類；一般有效行情不複製內容至量測欄位。
+
+`trace=1&profile=legacy` 僅供診斷請求重放改版前的 Referer／Accept／cache／redirect 選項。共同保留現有 15 秒 signal，以比較相同正式環境的等待階段；沒有 `trace=1` 時忽略 profile，APP 預設方式不變。
 
 資料解讀限制：`before_request_sent` 仍不能細分 DNS／TCP／TLS；`waiting_response_headers` 也不能單獨區分對端處理慢與送出後網路問題。未收到 Undici 事件會明確標為 `transport_unobserved`。

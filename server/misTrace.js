@@ -37,6 +37,7 @@ subscribe('undici:request:error', ({ request, error }) => {
 
 function snapshot(trace) {
   const stage = trace.times.bodyMs !== undefined ? 'complete'
+    : trace.times.bodyReceivedMs !== undefined || trace.times.wireBodyMs !== undefined ? 'body_received'
     : trace.times.headersMs !== undefined || trace.times.fetchHeadersMs !== undefined ? 'waiting_body'
       : trace.times.sentMs !== undefined ? 'waiting_response_headers'
         : trace.times.createdMs !== undefined ? 'before_request_sent' : 'transport_unobserved'

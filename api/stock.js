@@ -22,13 +22,14 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
   const markets = new Map()
   let cooldownUntil = 0
   let cooldownError = null
-  async function readBatch(symbols, force = false, hints = {}) {
+  async function readBatch(symbols, force = false, hints = {}, observation = {}) {
+    const profile = observation.profile ?? 'current'
     for (const symbol of symbols) {
       if (cache.has(symbol) && !isCurrentTwQuote(cache.get(symbol), now())) cache.delete(symbol)
     }
     const needed = symbols.filter(s => force || !cache.has(s) || now() - cache.get(s).fetchedAt >= CACHE_MS)
     if (!needed.length) return { cacheHit: true, samples: [] }
-    const requestKey = [...needed].sort().join(',')
+    const requestKey = `${profile}:${[...needed].sort().join(',')}`
     if (pending.has(requestKey)) return pending.get(requestKey)
     const startedAt = now()
     const samples = []
@@ -47,15 +48,30 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
         url.searchParams.set('delay', '0')
         const data = await observeMisRequest(async mark => {
           const response = await fetchImpl(url.toString(), {
-            headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-            signal, cache: 'no-store', redirect: 'error',
+            headers: profile === 'legacy'
+              ? { Referer: 'https://mis.twse.com.tw', 'User-Agent': 'Mozilla/5.0' }
+              : { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+            signal, ...(profile === 'legacy' ? {} : { cache: 'no-store', redirect: 'error' }),
           })
           mark('fetchHeadersMs')
           phase = 'response'
           if (!response.ok) {
             throw Object.assign(new Error('upstream'), { status: response.status })
           }
-          const data = await response.json()
+          const copy = observation.trace && typeof response.clone === 'function' ? response.clone() : null
+          let data
+          try { data = await response.json() }
+          catch (error) {
+            if (error instanceof SyntaxError) {
+              mark('bodyReceivedMs')
+              if (copy) {
+                const text = await copy.text()
+                error.invalidResponse = { contentType: response.headers.get('content-type'),
+                  characters: text.length, preview: text.slice(0, 220) }
+              }
+            }
+            throw error
+          }
           mark('bodyMs')
           if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw Object.assign(new Error('invalid_response'), { rtcode: data.rtcode })
           return data
@@ -82,7 +98,7 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       if (missingRoutes.length) await readSource(missingRoutes, true)
       while (cache.size > 300) cache.delete(cache.keys().next().value)
       while (markets.size > 300) markets.delete(markets.keys().next().value)
-      return { cacheHit: false, samples }
+      return { cacheHit: false, profile, samples }
     })()
     pending.set(requestKey, request)
     try { return await request } catch (error) {
@@ -125,7 +141,9 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     const groups = [symbols.filter(s => s === 't00'), symbols.filter(s => s !== 't00')].filter(g => g.length)
     const force = req.query?.fresh === '1'
     const trace = req.query?.trace === '1'
-    const results = await Promise.allSettled(groups.map(group => readBatch(group, force, hints)))
+    // Historical replay is diagnostic-only. The APP never opts into this mode.
+    const profile = trace && req.query?.profile === 'legacy' ? 'legacy' : 'current'
+    const results = await Promise.allSettled(groups.map(group => readBatch(group, force, hints, { trace, profile })))
     res.setHeader('Server-Timing', `quotes;dur=${(performance.now() - startedAt).toFixed(1)}`)
     const limited = results.some(r => r.status === 'rejected' && r.reason.status === 429)
     const quotes = {}, errors = {}, diagnostics = {}
@@ -151,7 +169,8 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
       .json({ quotes, errors, diagnostics, retryAfterSeconds: now() < cooldownUntil ? Math.ceil((cooldownUntil - now()) / 1000) : 0,
         ...(trace ? { telemetry: { runtime: misRuntime(), groups: groups.map((symbols, i) => ({ symbols,
           ...(results[i].status === 'fulfilled' ? results[i].value
-            : { samples: results[i].reason.transportSamples ?? [] }) })) } } : {}) })
+            : { profile, samples: results[i].reason.transportSamples ?? [],
+              invalidResponse: results[i].reason.invalidResponse }) })) } } : {}) })
   }
 }
 

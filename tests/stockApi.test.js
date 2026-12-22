@@ -57,6 +57,31 @@ test('trace mode reports source phases without changing requests, timeout signal
   assert.deepEqual(cached.body.telemetry.groups[0].samples, [])
 })
 
+test('historical transport replay is opt-in diagnostic mode and never changes ordinary requests', async () => {
+  const calls = []
+  const handler = createStockHandler({ now: () => start, fetchImpl: async (_, options) => {
+    calls.push(options)
+    return ok([item('2330')])
+  } })
+  await handler({ method: 'GET', query: { symbols: '2330', fresh: '1', profile: 'legacy' } }, response())
+  await handler({ method: 'GET', query: { symbols: '2330', fresh: '1', trace: '1', profile: 'legacy' } }, response())
+  assert.equal(calls[0].cache, 'no-store')
+  assert.equal(calls[0].headers.Accept, 'application/json')
+  assert.equal(calls[1].cache, undefined)
+  assert.equal(calls[1].headers.Referer, 'https://mis.twse.com.tw')
+  assert.equal(calls[1].signal.aborted, false)
+})
+
+test('diagnostic malformed-response capture distinguishes a complete HTML body from slow body delivery', async () => {
+  const handler = createStockHandler({ now: () => start, fetchImpl: async () =>
+    new Response('<html>temporary error</html>', { headers: { 'Content-Type': 'text/html' } }) })
+  const res = response()
+  await handler({ method: 'GET', query: { symbols: '2330', fresh: '1', trace: '1' } }, res)
+  assert.equal(res.body.telemetry.groups[0].samples[0].stage, 'body_received')
+  assert.equal(res.body.telemetry.groups[0].invalidResponse.contentType, 'text/html')
+  assert.equal(res.body.telemetry.groups[0].invalidResponse.preview, '<html>temporary error</html>')
+})
+
 test('diagnostics distinguish refusal, throttling, timeout, server and format errors', async () => {
   const cases = [
     [async () => ({ ok: false, status: 403 }), 'access_denied', 403],
