@@ -1208,7 +1208,7 @@ function WatchlistPage() {
         } catch (err) { errors.push(err.message) }
       })(),
       (async () => {
-        try { applyMap(await fetchStockMapCached(symbols, force)) }
+        try { await fetchStockMapCached(symbols, force, { onUpdate: applyMap }) }
         catch (err) {
           if (err.quotes) applyMap(err.quotes)
           errors.push(err.message)
@@ -1226,7 +1226,7 @@ function WatchlistPage() {
     if (!errors.length && preloadedSymbols.current !== preloadKey) {
       preloadedSymbols.current = preloadKey
       const otherSymbols = allSymbols.filter(symbol => !symbols.includes(symbol))
-      fetchStockMapCached(otherSymbols).then(applyMap).catch(() => {
+      fetchStockMapCached(otherSymbols, false, { onUpdate: applyMap, background: true }).catch(() => {
         if (preloadedSymbols.current === preloadKey) preloadedSymbols.current = ''
       })
     }
@@ -4341,7 +4341,7 @@ export default function App() {
       const oldest = oldestTwQuote(Object.values(map))
       if (oldest) setLastUpdated(quoteTimeText(oldest.quoteTime))
     }
-    try { applyMap(await fetchStockMapCached(currentHoldings.map(h => h.symbol), force)) }
+    try { await fetchStockMapCached(currentHoldings.map(h => h.symbol), force, { onUpdate: applyMap }) }
     catch (err) {
       if (err.quotes) applyMap(err.quotes)
       setFetchError(err.message)

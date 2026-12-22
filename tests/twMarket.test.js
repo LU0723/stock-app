@@ -144,6 +144,83 @@ test('switching to a prefetched category reuses quotes while the next refresh st
   assert.equal(batches.length, 3)
 })
 
+test('large lists paint completed batches before the slowest batch, with bounded stock concurrency and an independent index', async () => {
+  const gates = [], updates = {}
+  let active = 0, maximum = 0, done = false
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async url => {
+    const symbols = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    if (symbols[0] === 't00') return ok({ t00: quote('t00') })
+    active++; maximum = Math.max(maximum, active)
+    await new Promise(resolve => gates.push({ symbols, resolve }))
+    active--
+    return ok(Object.fromEntries(symbols.map(symbol => [symbol, quote(symbol)])))
+  } })
+  const symbols = Array.from({ length: 31 }, (_, i) => String(1000 + i))
+  const request = client.fetchQuotes(symbols, false, { onUpdate: map => Object.assign(updates, map) })
+    .then(result => { done = true; return result })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  await flush()
+  assert.equal(gates.length, 2)
+  assert.equal((await client.fetchQuotes(['t00'])).t00.price, 100)
+  gates[0].resolve()
+  await flush()
+  assert.equal(Object.keys(updates).length, 10)
+  assert.equal(done, false)
+  assert.equal(gates.length, 3)
+  for (let i = 1; i < 4; i++) {
+    gates[i].resolve()
+    await flush()
+  }
+  assert.equal(Object.keys(await request).length, 31)
+  assert.equal(maximum, 2)
+  assert.ok(gates.every(gate => gate.symbols.length <= 10))
+})
+
+test('new foreground work takes the next available slot ahead of queued background preloads', async () => {
+  const gates = []
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async url => {
+    const symbols = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    await new Promise(resolve => gates.push({ symbols, resolve }))
+    return ok(Object.fromEntries(symbols.map(symbol => [symbol, quote(symbol)])))
+  } })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const background = client.fetchQuotes(Array.from({ length: 30 }, (_, i) => String(1000 + i)), false, { background: true })
+  await flush()
+  const foreground = client.fetchQuotes(['2330'])
+  gates[0].resolve()
+  await flush()
+  assert.deepEqual(gates[2].symbols, ['2330'])
+  for (let i = 1; i < 4; i++) {
+    gates[i].resolve()
+    await flush()
+  }
+  assert.equal((await foreground)['2330'].price, 100)
+  assert.equal(Object.keys(await background).length, 30)
+})
+
+test('switching to a category already queued for preload promotes its existing batch without duplicate requests', async () => {
+  const gates = []
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async url => {
+    const symbols = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    await new Promise(resolve => gates.push({ symbols, resolve }))
+    return ok(Object.fromEntries(symbols.map(symbol => [symbol, quote(symbol)])))
+  } })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const background = client.fetchQuotes(Array.from({ length: 40 }, (_, i) => String(1000 + i)), false, { background: true })
+  await flush()
+  const foreground = client.fetchQuotes(['1035'])
+  gates[0].resolve()
+  await flush()
+  assert.ok(gates[2].symbols.includes('1035'))
+  for (let i = 1; i < 4; i++) {
+    gates[i].resolve()
+    await flush()
+  }
+  assert.equal((await foreground)['1035'].price, 100)
+  assert.equal(Object.keys(await background).length, 40)
+  assert.equal(gates.length, 4)
+})
+
 test('a slow stock request cannot delay the independent index request', async () => {
   let release
   const gate = new Promise(resolve => { release = resolve })

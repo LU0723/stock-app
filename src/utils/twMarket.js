@@ -38,6 +38,9 @@ export function quoteStatus(quote, now = Date.now()) {
 export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), now = Date.now,
   storage = () => globalThis.localStorage } = {}) {
   const cache = new Map(), pending = new Map()
+  const stockQueue = []
+  const queuedSymbols = new Map()
+  let activeStocks = 0
   let retryAt = 0
   const indexKey = 'taiex-last-quote-v1'
 
@@ -58,9 +61,40 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
     return null
   }
 
-  async function fetchQuotes(input, force = false) {
+  function scheduleStock(task, background, symbols) {
+    return new Promise((resolve, reject) => {
+      const job = { task, background, symbols, resolve, reject }
+      stockQueue.push(job)
+      for (const symbol of symbols) queuedSymbols.set(symbol, job)
+      pumpStocks()
+    })
+  }
+
+  function pumpStocks() {
+    while (activeStocks < 2 && stockQueue.length) {
+      const foreground = stockQueue.findIndex(job => !job.background)
+      const job = stockQueue.splice(foreground < 0 ? 0 : foreground, 1)[0]
+      for (const symbol of job.symbols) {
+        if (queuedSymbols.get(symbol) === job) queuedSymbols.delete(symbol)
+      }
+      activeStocks++
+      Promise.resolve().then(job.task).then(job.resolve, job.reject).finally(() => {
+        activeStocks--
+        pumpStocks()
+      })
+    }
+  }
+
+  async function fetchQuotes(input, force = false, { onUpdate, background = false } = {}) {
     const symbols = [...new Set(input)]
     if (!symbols.length) return {}
+    if (!background) {
+      for (const symbol of symbols) {
+        const job = queuedSymbols.get(symbol)
+        if (job) job.background = false
+      }
+      pumpStocks()
+    }
     cachedIndex()
     const ttl = taiwanSession(now()).active ? 20_000 : 5 * 60_000
     const needed = symbols.filter(s => {
@@ -70,9 +104,13 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
     if (needed.length && now() < retryAt) {
       throw new Error('行情查詢暫停，稍後自動重試；目前顯示上次資料')
     }
-    for (let i = 0; i < needed.length; i += 30) {
-      const batch = needed.slice(i, i + 30)
-      const request = (async () => {
+    const stocks = needed.filter(symbol => symbol !== 't00')
+    const batches = needed.includes('t00') ? [['t00']] : []
+    for (let i = 0; i < stocks.length; i += 10) batches.push(stocks.slice(i, i + 10))
+    for (const batch of batches) {
+      const read = async () => {
+        // A queued request must also respect a limit discovered by an earlier batch.
+        if (now() < retryAt) throw new Error('行情查詢暫停，稍後自動重試；目前顯示上次資料')
         const res = await fetchImpl(`/api/stock?symbols=${encodeURIComponent([...batch].sort().join(','))}${force ? '&fresh=1' : ''}`, {
           signal: AbortSignal.timeout(TW_CLIENT_TIMEOUT_MS),
         })
@@ -95,7 +133,9 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
         }
         data.quotes = accepted
         return data
-      })()
+      }
+      // The index has its own lane; a large watchlist must not delay it.
+      const request = batch[0] === 't00' ? read() : scheduleStock(read, background, batch)
       for (const symbol of batch) pending.set(symbol, request.then(data => {
         const quote = data.quotes?.[symbol]
         if (!quote || quote.symbol !== symbol || !Number.isFinite(quote.price) || quote.price <= 0) throw new Error(data.errors?.[symbol] || `${symbol} 無行情資料`)
@@ -104,7 +144,20 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
       }))
     }
     const waiting = symbols.map(s => pending.get(s))
-    const results = await Promise.allSettled(waiting.map((task, i) => task ?? Promise.resolve(cache.get(symbols[i]))))
+    const progress = {}
+    const publish = (symbol, quote) => {
+      if (!quote) return
+      progress[symbol] = quote
+      onUpdate?.({ ...progress })
+    }
+    const results = await Promise.allSettled(waiting.map((task, i) =>
+      Promise.resolve(task ?? cache.get(symbols[i])).then(quote => {
+        publish(symbols[i], quote)
+        return quote
+      }, error => {
+        publish(symbols[i], error.quote)
+        throw error
+      })))
     results.forEach((_, i) => { if (pending.get(symbols[i]) === waiting[i]) pending.delete(symbols[i]) })
     const quotes = {}, errors = []
     results.forEach((result, i) => {
