@@ -77,7 +77,8 @@
 因此使用 Node 內建 `diagnostics_channel` 與 `AsyncLocalStorage`，依 Undici 的同一 request 物件關聯 `create`、`sendHeaders`、`headers`、`trailers` 與 `error`。不替換 fetch、dispatcher、來源標頭或 AbortSignal，也不增加重試。
 
 - `createdMs`：Node 建立該 HTTP 請求。
-- `sentMs`：已將該請求寫入 socket；若後續直到逾時都沒有 `headersMs`，等待發生在送出請求之後，不能再歸因於本機前端佇列。
+- `sentMs`：Undici 即將把第一個位元組寫入已分配的 socket，不代表對端確認收件。
+- `writeCompleteMs`：Undici 的 `request:bodySent`，表示此 HTTP 請求已完成本機寫入。搭配 `peer` 的 MIS 目的位址，區分連線建立與寫入之後的等待；不是對端應用程式的收件確認。
 - `headersMs`：收到 HTTP 回應標頭。
 - `bodyMs`：JSON 內容讀取完成。
 - `activeAtStart`／`peakActive`：同一函式 instance 內的上游觀測數，不代表整個 Vercel 或所有使用者的總數。

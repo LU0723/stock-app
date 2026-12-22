@@ -20,7 +20,14 @@ subscribe('undici:request:create', ({ request }) => {
   requests.set(request, trace)
   trace.mark('createdMs')
 })
-subscribe('undici:client:sendHeaders', ({ request }) => requests.get(request)?.mark('sentMs'))
+subscribe('undici:client:sendHeaders', ({ request, socket }) => {
+  const trace = requests.get(request)
+  if (!trace) return
+  trace.mark('sentMs')
+  trace.peer = socket?.remoteAddress
+  trace.peerFamily = socket?.remoteFamily
+})
+subscribe('undici:request:bodySent', ({ request }) => requests.get(request)?.mark('writeCompleteMs'))
 subscribe('undici:request:headers', ({ request, response }) => {
   const trace = requests.get(request)
   if (!trace) return
@@ -39,10 +46,11 @@ function snapshot(trace) {
   const stage = trace.times.bodyMs !== undefined ? 'complete'
     : trace.times.bodyReceivedMs !== undefined || trace.times.wireBodyMs !== undefined ? 'body_received'
     : trace.times.headersMs !== undefined || trace.times.fetchHeadersMs !== undefined ? 'waiting_body'
-      : trace.times.sentMs !== undefined ? 'waiting_response_headers'
+      : trace.times.writeCompleteMs !== undefined ? 'waiting_response_headers'
+        : trace.times.sentMs !== undefined ? 'socket_assigned_before_write_complete'
         : trace.times.createdMs !== undefined ? 'before_request_sent' : 'transport_unobserved'
   return { instance, stage, elapsedMs: trace.elapsed(), ...trace.times,
-    httpStatus: trace.httpStatus, wireError: trace.wireError,
+    httpStatus: trace.httpStatus, wireError: trace.wireError, peer: trace.peer, peerFamily: trace.peerFamily,
     activeAtStart: trace.activeAtStart, peakActive: trace.peakActive }
 }
 

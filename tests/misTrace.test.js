@@ -13,13 +13,17 @@ test('a request sent before timeout is classified separately from a request not 
     await assert.rejects(observeMisRequest(async () => {
       const req = request()
       emit('undici:request:create', { request: req })
-      if (sent) emit('undici:client:sendHeaders', { request: req })
+      if (sent) {
+        emit('undici:client:sendHeaders', { request: req, socket: { remoteAddress: '192.0.2.1', remoteFamily: 'IPv4' } })
+        emit('undici:request:bodySent', { request: req })
+      }
       throw Object.assign(new Error('timeout'), { name: 'TimeoutError' })
     }, samples), /timeout/)
     assert.equal(samples.length, 1)
     assert.equal(samples[0].stage, sent ? 'waiting_response_headers' : 'before_request_sent')
     assert.equal(samples[0].headersMs, undefined)
     assert.equal(typeof samples[0].createdMs, 'number')
+    if (sent) assert.equal(samples[0].peer, '192.0.2.1')
   }
 })
 
@@ -32,6 +36,7 @@ test('diagnostic events stay associated with the right request under concurrent 
     emit('undici:request:create', { request: req })
     await gate
     emit('undici:client:sendHeaders', { request: req })
+    emit('undici:request:bodySent', { request: req })
     emit('undici:request:headers', { request: req, response: { statusCode: 200 } })
     mark('bodyMs')
     return 7
