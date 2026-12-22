@@ -18,9 +18,10 @@ function describeFailure(error) {
 // Short-lived memory only; no keys, broker login, database or paid host.
 export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
   const cache = new Map(), pending = new Map()
+  const markets = new Map()
   let cooldownUntil = 0
   let cooldownError = null
-  async function readBatch(symbols, force = false) {
+  async function readBatch(symbols, force = false, hints = {}) {
     for (const symbol of symbols) {
       if (cache.has(symbol) && !isCurrentTwQuote(cache.get(symbol), now())) cache.delete(symbol)
     }
@@ -32,32 +33,48 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     let phase = 'connect'
     const request = (async () => {
       if (now() < cooldownUntil) throw cooldownError
-      const channels = needed.flatMap(s => s === 't00' ? ['tse_t00.tw'] : [`tse_${s}.tw`, `otc_${s}.tw`])
-      const url = new URL(ENDPOINT)
-      url.searchParams.set('ex_ch', channels.join('|'))
-      url.searchParams.set('json', '1')
-      url.searchParams.set('delay', '0')
-      const response = await fetchImpl(url.toString(), {
-        headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-        signal: AbortSignal.timeout(TWSE_REQUEST_TIMEOUT_MS), cache: 'no-store', redirect: 'error',
-      })
-      phase = 'response'
-      if (!response.ok) {
-        throw Object.assign(new Error('upstream'), { status: response.status })
+      const routes = Object.fromEntries(needed.map(symbol => [symbol, markets.get(symbol) || hints[symbol]]))
+      const signal = AbortSignal.timeout(TWSE_REQUEST_TIMEOUT_MS)
+      async function readSource(requested, both = false) {
+        phase = 'connect'
+        const channels = requested.flatMap(s => s === 't00' ? ['tse_t00.tw']
+          : !both && routes[s] ? [`${routes[s]}_${s}.tw`] : [`tse_${s}.tw`, `otc_${s}.tw`])
+        const url = new URL(ENDPOINT)
+        url.searchParams.set('ex_ch', channels.join('|'))
+        url.searchParams.set('json', '1')
+        url.searchParams.set('delay', '0')
+        const response = await fetchImpl(url.toString(), {
+          headers: { Referer: 'https://mis.twse.com.tw/stock/index.jsp', 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+          signal, cache: 'no-store', redirect: 'error',
+        })
+        phase = 'response'
+        if (!response.ok) {
+          throw Object.assign(new Error('upstream'), { status: response.status })
+        }
+        const data = await response.json()
+        if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw Object.assign(new Error('invalid_response'), { rtcode: data.rtcode })
+        const fetchedAt = now()
+        const found = new Set()
+        for (const item of data.msgArray) {
+          const symbol = String(item.c ?? '')
+          if (!requested.includes(symbol)) continue
+          found.add(symbol)
+          if (['tse', 'otc'].includes(item.ex)) markets.set(symbol, item.ex)
+          try {
+            const quote = parseMisQuote(item, fetchedAt)
+            if (!isCurrentTwQuote(quote, fetchedAt)) continue
+            cache.set(symbol, reconcileQuote(cache.get(symbol), quote))
+          } catch { /* Empty channel placeholders must not overwrite real quotes. */ }
+        }
+        return found
       }
-      const data = await response.json()
-      if (data.rtcode !== '0000' || !Array.isArray(data.msgArray)) throw Object.assign(new Error('invalid_response'), { rtcode: data.rtcode })
-      const fetchedAt = now()
-      for (const item of data.msgArray) {
-        const symbol = String(item.c ?? '')
-        if (!needed.includes(symbol)) continue
-        try {
-          const quote = parseMisQuote(item, fetchedAt)
-          if (!isCurrentTwQuote(quote, fetchedAt)) continue
-          cache.set(symbol, reconcileQuote(cache.get(symbol), quote))
-        } catch { /* Empty channel placeholders must not overwrite real quotes. */ }
-      }
+      const found = await readSource(needed)
+      // Only a valid response missing a routed channel triggers rediscovery.
+      // Network failures and access restrictions are never retried here.
+      const missingRoutes = needed.filter(symbol => routes[symbol] && !found.has(symbol))
+      if (missingRoutes.length) await readSource(missingRoutes, true)
       while (cache.size > 300) cache.delete(cache.keys().next().value)
+      while (markets.size > 300) markets.delete(markets.keys().next().value)
     })()
     pending.set(requestKey, request)
     try { await request } catch (error) {
@@ -85,9 +102,20 @@ export function createStockHandler({ fetchImpl = fetch, now = Date.now } = {}) {
     if (!symbols.length || symbols.length > 30 || symbols.some(s => s !== 't00' && !/^[0-9]{4,6}[A-Z]?$/.test(s))) {
       return res.status(400).json({ error: '股票代號格式錯誤，單次最多查詢 30 檔' })
     }
+    const hints = {}
+    if (req.query?.markets !== undefined) {
+      if (typeof req.query.markets !== 'string') return res.status(400).json({ error: '市場別格式錯誤' })
+      for (const entry of req.query.markets.split(',')) {
+        const [symbol, market, extra] = entry.split(':')
+        if (!symbols.includes(symbol) || !['tse', 'otc'].includes(market) || extra !== undefined || hints[symbol]) {
+          return res.status(400).json({ error: '市場別格式錯誤' })
+        }
+        hints[symbol] = market
+      }
+    }
     const groups = [symbols.filter(s => s === 't00'), symbols.filter(s => s !== 't00')].filter(g => g.length)
     const force = req.query?.fresh === '1'
-    const results = await Promise.allSettled(groups.map(group => readBatch(group, force)))
+    const results = await Promise.allSettled(groups.map(group => readBatch(group, force, hints)))
     res.setHeader('Server-Timing', `quotes;dur=${(performance.now() - startedAt).toFixed(1)}`)
     const limited = results.some(r => r.status === 'rejected' && r.reason.status === 429)
     const quotes = {}, errors = {}, diagnostics = {}

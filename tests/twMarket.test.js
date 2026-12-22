@@ -96,6 +96,36 @@ test('corrupt persistent index cannot poison cache indefinitely', () => {
   assert.equal(client.cachedIndex(), null)
 })
 
+test('verified ETF markets survive reload and are sent as hints without persisting prices', async () => {
+  const values = new Map(), urls = []
+  const storage = () => ({ getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) })
+  const fetchImpl = async url => {
+    urls.push(url)
+    return ok({ '0050': { ...quote('0050'), market: 'tse' }, '00719B': { ...quote('00719B'), market: 'otc' } })
+  }
+  await createTwQuoteClient({ now: () => start, storage, fetchImpl }).fetchQuotes(['0050', '00719B'])
+  const saved = JSON.parse(values.get('twse-symbol-markets-v1'))
+  assert.deepEqual(saved, { '0050': 'tse', '00719B': 'otc' })
+  await createTwQuoteClient({ now: () => start, storage, fetchImpl }).fetchQuotes(['0050', '00719B'])
+  assert.equal(new URL(urls[1], 'https://test.local').searchParams.get('markets'), '0050:tse,00719B:otc')
+})
+
+test('one failed ETF batch reports its shared timeout once while preserving same-day prices', async () => {
+  const symbols = ['0050', '00719B', '00631L']
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: async () => ({
+    ok: true, json: async () => ({
+      quotes: Object.fromEntries(symbols.map(symbol => [symbol, quote(symbol)])),
+      errors: Object.fromEntries(symbols.map(symbol => [symbol, '行情逾時'])),
+    }),
+  }) })
+  await assert.rejects(client.fetchQuotes(symbols), error => {
+    assert.equal(error.message.match(/行情逾時/g).length, 1)
+    assert.ok(symbols.every(symbol => error.message.includes(symbol)))
+    assert.equal(Object.keys(error.quotes).length, 3)
+    return true
+  })
+})
+
 test('partial errors retain successful quotes and stop requests during 429 backoff', async () => {
   let calls = 0, time = start
   const client = createTwQuoteClient({ now: () => time, storage: () => null,

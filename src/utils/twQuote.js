@@ -212,6 +212,7 @@ export function parseMisQuote(item, fetchedAt = Date.now()) {
   const quoteTime = Number.isFinite(sourceAt) && sourceAt > 0 ? sourceAt : misDateTime(item.d, item.t)
   return {
     symbol: item.c, name: item.c === 't00' ? '加權指數' : item.n,
+    market: ['tse', 'otc'].includes(item.ex) ? item.ex : undefined,
     price: parsed.displayPrice, lastPrice: parsed.lastPrice,
     bestBid: parsed.bestBid, bestAsk: parsed.bestAsk,
     isTrial: parsed.isTrial, bidIsMarket: parsed.bidIsMarket, askIsMarket: parsed.askIsMarket,

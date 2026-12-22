@@ -141,6 +141,40 @@ test('stable upstream URLs and short backend reuse avoid new source work on navi
   assert.match(second.headers['Server-Timing'], /^quotes;dur=/)
 })
 
+test('verified markets replace dual-market queries, including OTC bond ETFs', async () => {
+  let time = start
+  const calls = []
+  const handler = createStockHandler({ now: () => time, fetchImpl: async url => {
+    calls.push(new URL(url).searchParams.get('ex_ch'))
+    return ok([{ ...item('0050', time), ex: 'tse' }, { ...item('00719B', time), ex: 'otc' }])
+  } })
+  await handler(request('0050,00719B'), response())
+  assert.equal(calls[0], 'tse_0050.tw|otc_0050.tw|tse_00719B.tw|otc_00719B.tw')
+  time += 10001
+  const res = response()
+  await handler(request('0050,00719B'), res)
+  assert.equal(calls[1], 'tse_0050.tw|otc_00719B.tw')
+  assert.equal(res.body.quotes['00719B'].market, 'otc')
+})
+
+test('persisted market hints work on a cold server and rediscovery corrects an outdated hint within the same deadline', async () => {
+  const calls = [], signals = []
+  const handler = createStockHandler({ now: () => start, fetchImpl: async (url, options) => {
+    const channels = new URL(url).searchParams.get('ex_ch')
+    calls.push(channels); signals.push(options.signal)
+    return ok(channels === 'tse_00719B.tw' ? [] : [{ ...item('00719B'), ex: 'otc' }])
+  } })
+  const res = response()
+  await handler({ method: 'GET', query: { symbols: '00719B', markets: '00719B:tse' } }, res)
+  assert.deepEqual(calls, ['tse_00719B.tw', 'tse_00719B.tw|otc_00719B.tw'])
+  assert.equal(signals[0], signals[1])
+  assert.equal(res.body.quotes['00719B'].market, 'otc')
+  const invalid = response()
+  await handler({ method: 'GET', query: { symbols: '0050', markets: '2330:tse' } }, invalid)
+  assert.equal(invalid.code, 400)
+  assert.equal(calls.length, 2)
+})
+
 test('partial index failure preserves stocks and respects upstream cooldown', async () => {
   let calls = 0, time = start
   const handler = createStockHandler({ now: () => time, fetchImpl: async url => {

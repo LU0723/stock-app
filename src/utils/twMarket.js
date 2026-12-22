@@ -43,6 +43,20 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
   let activeStocks = 0
   let retryAt = 0
   const indexKey = 'taiex-last-quote-v1'
+  const marketsKey = 'twse-symbol-markets-v1'
+  const marketHints = {}
+  let marketsLoaded = false
+
+  function loadMarkets() {
+    if (marketsLoaded) return
+    marketsLoaded = true
+    try {
+      const saved = JSON.parse(storage()?.getItem(marketsKey) ?? '{}')
+      for (const [symbol, market] of Object.entries(saved ?? {})) {
+        if (/^[0-9]{4,6}[A-Z]?$/.test(symbol) && ['tse', 'otc'].includes(market)) marketHints[symbol] = market
+      }
+    } catch { /* Market discovery still works without storage. */ }
+  }
 
   function cachedIndex() {
     for (const [symbol, quote] of cache) {
@@ -88,6 +102,7 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
   async function fetchQuotes(input, force = false, { onUpdate, background = false } = {}) {
     const symbols = [...new Set(input)]
     if (!symbols.length) return {}
+    loadMarkets()
     if (!background) {
       for (const symbol of symbols) {
         const job = queuedSymbols.get(symbol)
@@ -111,13 +126,16 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
       const read = async () => {
         // A queued request must also respect a limit discovered by an earlier batch.
         if (now() < retryAt) throw new Error('行情查詢暫停，稍後自動重試；目前顯示上次資料')
-        const res = await fetchImpl(`/api/stock?symbols=${encodeURIComponent([...batch].sort().join(','))}${force ? '&fresh=1' : ''}`, {
+        const sorted = [...batch].sort()
+        const hints = sorted.filter(symbol => marketHints[symbol]).map(symbol => `${symbol}:${marketHints[symbol]}`)
+        const res = await fetchImpl(`/api/stock?symbols=${encodeURIComponent(sorted.join(','))}${hints.length ? `&markets=${encodeURIComponent(hints.join(','))}` : ''}${force ? '&fresh=1' : ''}`, {
           signal: AbortSignal.timeout(TW_CLIENT_TIMEOUT_MS),
         })
         const data = await res.json()
         if (data.retryAfterSeconds || res.status === 429) retryAt = now() + (data.retryAfterSeconds || 60) * 1000
         if (!res.ok) throw new Error(data.error || Object.values(data.errors ?? {})[0] || '行情讀取失敗')
         const accepted = {}
+        let marketsChanged = false
         for (const [symbol, quote] of Object.entries(data.quotes ?? {})) {
           if (!batch.includes(symbol) || quote?.symbol !== symbol || !Number.isFinite(quote.price) || quote.price <= 0) continue
           if (!isCurrentTwQuote(quote, now())) {
@@ -127,9 +145,16 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
           const latest = reconcileQuote(cache.get(symbol), quote)
           accepted[symbol] = latest
           cache.set(symbol, latest)
+          if (['tse', 'otc'].includes(quote.market) && marketHints[symbol] !== quote.market) {
+            marketHints[symbol] = quote.market
+            marketsChanged = true
+          }
           if (symbol === 't00') {
             try { storage()?.setItem(indexKey, JSON.stringify(latest)) } catch { /* optional cache */ }
           }
+        }
+        if (marketsChanged) {
+          try { storage()?.setItem(marketsKey, JSON.stringify(marketHints)) } catch { /* optional metadata */ }
         }
         data.quotes = accepted
         return data
@@ -170,7 +195,8 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
     if (errors.length) {
       const messages = [...new Set(errors.map(e => e.message))]
       const message = messages.length === 1 && !Object.keys(quotes).length
-        ? messages[0] : errors.map(e => `${e.symbol}：${e.message}`).join('；')
+        ? messages[0] : messages.map(message =>
+          `${errors.filter(error => error.message === message).map(error => error.symbol).join('、')}：${message}`).join('；')
       throw Object.assign(new Error(message), { quotes })
     }
     return quotes
