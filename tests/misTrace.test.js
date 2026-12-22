@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { channel } from 'node:diagnostics_channel'
 import test from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { observeMisRequest } from '../server/misTrace.js'
 
 const request = () => ({ origin: 'https://mis.twse.com.tw' })
@@ -65,4 +66,35 @@ test('unrelated requests and malformed diagnostic events do not affect trace or 
   }, samples), 'unchanged')
   assert.equal(samples[0].createdMs, undefined)
   assert.equal(samples[0].stage, 'complete')
+})
+
+test('connection counters are read without exposing socket objects or modifying the outcome', async () => {
+  const samples = []
+  const socket = { remoteAddress: '192.0.2.1', remoteFamily: 'IPv4', bytesWritten: 100, bytesRead: 40 }
+  await observeMisRequest(async mark => {
+    const req = request()
+    emit('undici:request:create', { request: req })
+    emit('undici:client:sendHeaders', { request: req, socket })
+    socket.bytesWritten += 250
+    socket.bytesRead += 600
+    emit('undici:request:bodySent', { request: req })
+    mark('bodyMs')
+  }, samples)
+  assert.equal(samples[0].connectionBytesWrittenSinceAssigned, 250)
+  assert.equal(samples[0].connectionBytesReadSinceAssigned, 600)
+  assert.equal(samples[0].socket, undefined)
+})
+
+test('event-loop measurement detects a deliberate local stall without changing the wrapped result', async () => {
+  const samples = []
+  const result = await observeMisRequest(async () => {
+    await sleep(40)
+    const until = performance.now() + 70
+    while (performance.now() < until) { /* Controlled local stall, no network. */ }
+    await sleep(40)
+    return 'unchanged'
+  }, samples)
+  assert.equal(result, 'unchanged')
+  assert.ok(samples[0].eventLoopSamples > 0)
+  assert.ok(samples[0].eventLoopMaxIntervalMs >= 50)
 })

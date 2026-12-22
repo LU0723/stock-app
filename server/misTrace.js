@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { channel } from 'node:diagnostics_channel'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 
 // Observe Node's existing fetch; never replace its dispatcher, headers or signal.
 const context = new AsyncLocalStorage()
@@ -26,6 +27,9 @@ subscribe('undici:client:sendHeaders', ({ request, socket }) => {
   trace.mark('sentMs')
   trace.peer = socket?.remoteAddress
   trace.peerFamily = socket?.remoteFamily
+  trace.socket = socket
+  trace.bytesWritten = socket?.bytesWritten
+  trace.bytesRead = socket?.bytesRead
 })
 subscribe('undici:request:bodySent', ({ request }) => requests.get(request)?.mark('writeCompleteMs'))
 subscribe('undici:request:headers', ({ request, response }) => {
@@ -51,11 +55,17 @@ function snapshot(trace) {
         : trace.times.createdMs !== undefined ? 'before_request_sent' : 'transport_unobserved'
   return { instance, stage, elapsedMs: trace.elapsed(), ...trace.times,
     httpStatus: trace.httpStatus, wireError: trace.wireError, peer: trace.peer, peerFamily: trace.peerFamily,
+    connectionBytesWrittenSinceAssigned: Number.isFinite(trace.socket?.bytesWritten) && Number.isFinite(trace.bytesWritten)
+      ? trace.socket.bytesWritten - trace.bytesWritten : undefined,
+    connectionBytesReadSinceAssigned: Number.isFinite(trace.socket?.bytesRead) && Number.isFinite(trace.bytesRead)
+      ? trace.socket.bytesRead - trace.bytesRead : undefined,
     activeAtStart: trace.activeAtStart, peakActive: trace.peakActive }
 }
 
 export async function observeMisRequest(read, samples) {
   const started = performance.now()
+  const eventLoop = monitorEventLoopDelay({ resolution: 20 })
+  eventLoop.enable()
   const trace = {
     times: {}, activeAtStart: active.size + 1, peakActive: active.size + 1,
     elapsed: () => Math.round((performance.now() - started) * 10) / 10,
@@ -66,7 +76,9 @@ export async function observeMisRequest(read, samples) {
   try {
     return await context.run(trace, () => read(name => trace.mark(name)))
   } finally {
-    samples.push(snapshot(trace))
+    eventLoop.disable()
+    samples.push({ ...snapshot(trace), eventLoopSamples: eventLoop.count,
+      eventLoopMaxIntervalMs: Math.round(eventLoop.max / 100_000) / 10 })
     active.delete(trace)
   }
 }
