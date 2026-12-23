@@ -1,6 +1,8 @@
 import { reconcileQuote, isCurrentTwQuote } from './twQuote.js'
 import { TW_CLIENT_TIMEOUT_MS } from './twRequest.js'
 
+const STOCK_BATCH_SIZE = 5
+
 export function taiwanSession(now = Date.now()) {
   const date = new Date(now + 8 * 60 * 60 * 1000)
   const weekday = date.getUTCDay()
@@ -121,7 +123,11 @@ export function createTwQuoteClient({ fetchImpl = (...args) => fetch(...args), n
     }
     const stocks = needed.filter(symbol => symbol !== 't00')
     const batches = needed.includes('t00') ? [['t00']] : []
-    for (let i = 0; i < stocks.length; i += 10) batches.push(stocks.slice(i, i + 10))
+    // Use the same small batches for visible lists and preloads so a category
+    // switch cannot join a larger background request and wait for all of it.
+    for (let i = 0; i < stocks.length; i += STOCK_BATCH_SIZE) {
+      batches.push(stocks.slice(i, i + STOCK_BATCH_SIZE))
+    }
     for (const batch of batches) {
       const read = async () => {
         // A queued request must also respect a limit discovered by an earlier batch.

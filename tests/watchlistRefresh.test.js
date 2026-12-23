@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { parse } from '@babel/parser'
+import { createTwQuoteClient, taiwanSession } from '../src/utils/twMarket.js'
+import { clearStaleTwQuote, mergeRealtimeQuote } from '../src/utils/twQuote.js'
 
 // Exercise the actual refresh function without installing a DOM/test renderer.
 const appSource = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8')
@@ -105,3 +107,66 @@ test('an older refresh of the same category cannot overwrite a newer refresh suc
   assert.deepEqual(afterNewSuccess, { error: null, loading: false, lastUpdated: '200' })
   assert.deepEqual(afterOldFailure, afterNewSuccess)
 })
+
+for (const slowFails of [false, true]) {
+  test(`watchlist state displays a fast batch before the slow batch ${slowFails ? 'times out' : 'finishes'}`, async () => {
+    let time = Date.parse('2026-12-23T10:00:00+08:00')
+    const symbols = ['0050', '00981A', '00403A', '00719B', '00685L', '00663L', '00675L', '00631L']
+    const makeQuote = (symbol, quoteTime = time) => ({ symbol, provider: 'twse', price: 100,
+      fetchedAt: time, quoteTime, tradeTime: quoteTime, priceSource: 'trade' })
+    let holdings = {
+      watch1: { name: 'ETF', items: symbols.map(symbol => ({
+        ...makeQuote(symbol, time - 86400000), shares: 100, avgCost: 80,
+      })) },
+    }
+    const gates = [], saved = []
+    const ui = { loading: false, error: null }
+    const client = createTwQuoteClient({ now: () => time, storage: () => null, fetchImpl: url => {
+      const batch = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+      if (batch[0] === 't00') return Promise.resolve({ ok: true, json: async () => ({ quotes: { t00: makeQuote('t00') } }) })
+      return new Promise(resolve => gates.push({ symbols: batch, resolve }))
+    } })
+    const refresh = createRefresh({
+      activeTab: 'watch1', activeTabRef: { current: 'watch1' }, refreshVersion: { current: 0 },
+      quoteDay: taiwanSession(time).date, preloadedSymbols: { current: '' }, WATCH_KEYS: ['watch1'],
+      fetchStockMapCached: client.fetchQuotes,
+      setIsFetching: value => { ui.loading = value }, setFetchError: value => { ui.error = value },
+      setLastUpdated: () => {}, setTaiex: () => {},
+      setWatchlistMap: updater => { holdings = updater(holdings) },
+      saveWatchlist: map => { saved.push(structuredClone(map)) },
+      clearStaleTwQuote: value => clearStaleTwQuote(value, time), mergeRealtimeQuote,
+      oldestTwQuote: quotes => [...quotes].sort((a, b) => a.quoteTime - b.quoteTime)[0], quoteTimeText: String,
+    })
+    const pendingRefresh = refresh(holdings)
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+    const success = gate => ({ ok: true, json: async () => ({
+      quotes: Object.fromEntries(gate.symbols.map(symbol => [symbol, makeQuote(symbol)])),
+    }) })
+    await flush()
+    assert.equal(gates.length, 2)
+
+    time += 4000
+    gates[1].resolve(success(gates[1]))
+    await flush()
+    const fastSymbols = new Set(gates[1].symbols)
+    assert.equal(ui.loading, true, 'the slow request is deliberately still pending')
+    assert.ok(saved.length > 0, 'fast prices must be applied and persisted before the overall refresh finishes')
+    for (const item of holdings.watch1.items) {
+      assert.equal(item.price, fastSymbols.has(item.symbol) ? 100 : 0, 'only current-day completed prices are visible')
+      assert.equal(item.shares, 100)
+      assert.equal(item.avgCost, 80)
+    }
+
+    time += 11000
+    gates[0].resolve(slowFails
+      ? { ok: false, status: 502, json: async () => ({ error: '來源逾時' }) }
+      : success(gates[0]))
+    await pendingRefresh
+    assert.equal(ui.loading, false)
+    if (slowFails) assert.match(ui.error, /來源逾時/)
+    else assert.equal(ui.error, null)
+    for (const item of holdings.watch1.items) {
+      assert.equal(item.price, !slowFails || fastSymbols.has(item.symbol) ? 100 : 0)
+    }
+  })
+}

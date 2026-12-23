@@ -227,16 +227,68 @@ test('large lists paint completed batches before the slowest batch, with bounded
   assert.equal((await client.fetchQuotes(['t00'])).t00.price, 100)
   gates[0].resolve()
   await flush()
-  assert.equal(Object.keys(updates).length, 10)
+  assert.equal(Object.keys(updates).length, 5)
   assert.equal(done, false)
   assert.equal(gates.length, 3)
-  for (let i = 1; i < 4; i++) {
+  for (let i = 1; i < gates.length; i++) {
     gates[i].resolve()
     await flush()
   }
   assert.equal(Object.keys(await request).length, 31)
   assert.equal(maximum, 2)
-  assert.ok(gates.every(gate => gate.symbols.length <= 10))
+  assert.ok(gates.every(gate => gate.symbols.length <= 5))
+  assert.equal(gates.length, 7)
+})
+
+test('an eight-stock category publishes the fast small batch while the first batch is still waiting', async () => {
+  const symbols = ['0050', '00981A', '00403A', '00719B', '00685L', '00663L', '00675L', '00631L']
+  const gates = [], updates = {}
+  let time = start, done = false
+  const client = createTwQuoteClient({ now: () => time, storage: () => null, fetchImpl: url => {
+    const batch = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    return new Promise(resolve => gates.push({ symbols: batch, resolve }))
+  } })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const request = client.fetchQuotes(symbols, false, { onUpdate: map => Object.assign(updates, map) })
+    .then(quotes => { done = true; return quotes })
+  await flush()
+  assert.equal(gates.length, 2, 'eight stocks must not share a single slow response')
+  assert.ok(gates.every(gate => gate.symbols.length <= 5))
+
+  time = start + 4000
+  gates[1].resolve(ok(Object.fromEntries(gates[1].symbols.map(symbol => [symbol, quote(symbol, time)]))))
+  await flush()
+  assert.deepEqual(Object.keys(updates).sort(), [...gates[1].symbols].sort())
+  assert.equal(done, false)
+  assert.ok(gates[0].symbols.every(symbol => !updates[symbol]))
+
+  time = start + 12000
+  gates[0].resolve(ok(Object.fromEntries(gates[0].symbols.map(symbol => [symbol, quote(symbol, time)]))))
+  assert.equal(Object.keys(await request).length, 8)
+})
+
+test('a slow small batch timing out cannot discard prices already published by the other batch', async () => {
+  const symbols = Array.from({ length: 8 }, (_, i) => String(1000 + i))
+  const gates = [], updates = {}
+  const client = createTwQuoteClient({ now: () => start, storage: () => null, fetchImpl: url => {
+    const batch = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    return new Promise(resolve => gates.push({ symbols: batch, resolve }))
+  } })
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  const request = client.fetchQuotes(symbols, false, { onUpdate: map => Object.assign(updates, map) })
+  const failed = assert.rejects(request, error => {
+    assert.match(error.message, /來源逾時/)
+    assert.deepEqual(Object.keys(error.quotes).sort(), [...gates[1].symbols].sort())
+    return true
+  })
+  await flush()
+  assert.equal(gates.length, 2)
+  gates[1].resolve(ok(Object.fromEntries(gates[1].symbols.map(symbol => [symbol, quote(symbol)]))))
+  await flush()
+  assert.equal(Object.keys(updates).length, 3)
+  gates[0].resolve({ ok: false, status: 502, json: async () => ({ error: '來源逾時' }) })
+  await failed
+  assert.equal(Object.keys(updates).length, 3)
 })
 
 test('new foreground work takes the next available slot ahead of queued background preloads', async () => {
@@ -253,7 +305,7 @@ test('new foreground work takes the next available slot ahead of queued backgrou
   gates[0].resolve()
   await flush()
   assert.deepEqual(gates[2].symbols, ['2330'])
-  for (let i = 1; i < 4; i++) {
+  for (let i = 1; i < gates.length; i++) {
     gates[i].resolve()
     await flush()
   }
@@ -275,13 +327,13 @@ test('switching to a category already queued for preload promotes its existing b
   gates[0].resolve()
   await flush()
   assert.ok(gates[2].symbols.includes('1035'))
-  for (let i = 1; i < 4; i++) {
+  for (let i = 1; i < gates.length; i++) {
     gates[i].resolve()
     await flush()
   }
   assert.equal((await foreground)['1035'].price, 100)
   assert.equal(Object.keys(await background).length, 40)
-  assert.equal(gates.length, 4)
+  assert.equal(gates.length, 8)
 })
 
 test('a slow stock request cannot delay the independent index request', async () => {
