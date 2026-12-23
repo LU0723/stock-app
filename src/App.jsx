@@ -3,6 +3,7 @@ import { calculateXIRR } from './utils/xirr'
 import { getMonthlyReturns, getCumulativeReturn } from './utils/performance'
 import { mergeRealtimeQuote, clearStaleTwQuote } from './utils/twQuote'
 import { fetchStockMap, fetchStockMapCached, getCachedTaiwanIndex, quoteStatus, quoteTimeText, twRefreshInterval } from './utils/twMarket'
+import { loadTwStartupQuotes } from './utils/twStartup'
 import { useTwAutoRefresh, useTwQuoteDay } from './hooks/useTwAutoRefresh'
 import {
   DndContext, closestCenter,
@@ -1055,8 +1056,7 @@ function WatchlistForm({ onSave, onCancel, existingSymbols = [] }) {
 
 // ─── 自選股頁 ─────────────────────────────────────────────────────────────────
 
-function WatchlistPage() {
-  const [storedWatchlistMap, setWatchlistMap] = useState(loadWatchlist)
+function WatchlistPage({ storedWatchlistMap, setWatchlistMap, startupPriorityReady }) {
   const quoteDay = useTwQuoteDay()
   const watchlistMap = useMemo(() => Object.fromEntries(Object.entries(storedWatchlistMap).map(([key, cat]) =>
     [key, { ...cat, items: cat.items.map(item => clearStaleTwQuote(item)) }])), [storedWatchlistMap, quoteDay])
@@ -1068,7 +1068,6 @@ function WatchlistPage() {
   const [lastUpdated,  setLastUpdated]  = useState('--')
   const [fetchError, setFetchError] = useState(null)
   const refreshVersion = useRef(0)
-  const preloadedSymbols = useRef('')
   const [sortLocked,   setSortLocked]   = useState(loadSortLocked)
   const [renamingKey,  setRenamingKey]  = useState(null)
   const [renameInput,  setRenameInput]  = useState('')
@@ -1221,22 +1220,11 @@ function WatchlistPage() {
     if (!isCurrent()) return
     setFetchError(errors.length ? [...new Set(errors)].join('；') : null)
     setIsFetching(false)
-    // Warm the other categories only after the visible category is ready.
-    // Do not keep its spinner waiting for background data.
-    const allSymbols = [...new Set(WATCH_KEYS.flatMap(key =>
-      (currentMap[key]?.items ?? []).map(item => item.symbol)))].sort()
-    const preloadKey = `${quoteDay}:${allSymbols.join(',')}`
-    if (!errors.length && preloadedSymbols.current !== preloadKey) {
-      preloadedSymbols.current = preloadKey
-      const otherSymbols = allSymbols.filter(symbol => !symbols.includes(symbol))
-      fetchStockMapCached(otherSymbols, false, { onUpdate: applyMap, background: true }).catch(() => {
-        if (preloadedSymbols.current === preloadKey) preloadedSymbols.current = ''
-      })
-    }
   }
 
   const visibleSymbolsKey = `${activeTab}:${[...new Set(['t00', ...list.map(i => i.symbol)])].sort().join(',')}`
-  useTwAutoRefresh(() => refreshWatchlist(watchlistMap), visibleSymbolsKey)
+  useTwAutoRefresh(() => refreshWatchlist(watchlistMap), visibleSymbolsKey,
+    startupPriorityReady || activeTab === 'watch1' || activeTab === 'watch2')
 
   function addItem(item) {
     saveMap({ ...watchlistMap, [activeTab]: { ...activeCat, items: [...list, item] } })
@@ -4303,6 +4291,9 @@ function BottomNav({ activePage, onNavigate, advancedMode }) {
 
 export default function App() {
   const [storedHoldings, setHoldings] = useState(loadHoldings)
+  const [storedWatchlistMap, setWatchlistMap] = useState(loadWatchlist)
+  const [startupPriorityReady, setStartupPriorityReady] = useState(false)
+  const startupStarted = useRef(false)
   const quoteDay = useTwQuoteDay()
   const holdings = useMemo(() => storedHoldings.map(h => clearStaleTwQuote(h)), [storedHoldings, quoteDay])
   const [modal,       setModal]       = useState(null)
@@ -4351,9 +4342,38 @@ export default function App() {
     } finally { setIsFetching(false) }
   }
 
+  async function loadOpeningQuotes(currentHoldings, currentWatchlist) {
+    function applyMap(map) {
+      setHoldings(prev => {
+        if (!prev.some(item => map[item.symbol])) return prev
+        const next = prev.map(item => mergeRealtimeQuote(clearStaleTwQuote(item), map[item.symbol]))
+        saveHoldings(next)
+        return next
+      })
+      setWatchlistMap(prev => {
+        const next = Object.fromEntries(WATCH_KEYS.map(key => [key, {
+          ...prev[key], items: prev[key].items.map(item => mergeRealtimeQuote(clearStaleTwQuote(item), map[item.symbol])),
+        }]))
+        saveWatchlist(next)
+        return next
+      })
+    }
+    return loadTwStartupQuotes({
+      holdings: currentHoldings, watchlist: currentWatchlist, fetchQuotes: fetchStockMapCached,
+      onUpdate: applyMap, onPrioritySettled: () => setStartupPriorityReady(true),
+    })
+  }
+
   useEffect(() => {
-    // Shared client coalesces startup, StrictMode and watchlist index requests.
+    // One staged preload per app opening, shared with visible-page requests.
+    if (startupStarted.current) return
+    startupStarted.current = true
+    // The index keeps its independent lane and does not gate later stocks.
     fetchStockMapCached(['t00']).catch(() => {})
+    loadOpeningQuotes(holdings, storedWatchlistMap).catch(error => {
+      setStartupPriorityReady(true)
+      console.warn('twse_startup_failure', error)
+    })
   }, [])
   const holdingsSymbolsKey = [...new Set(holdings.map(h => h.symbol))].sort().join(',')
   useTwAutoRefresh(() => refreshPrices(holdings), holdingsSymbolsKey,
@@ -4447,7 +4467,8 @@ export default function App() {
       )}
 
       {/* ── 自選股頁 ── */}
-      {activePage === 'watchlist' && <WatchlistPage />}
+      {activePage === 'watchlist' && <WatchlistPage storedWatchlistMap={storedWatchlistMap}
+        setWatchlistMap={setWatchlistMap} startupPriorityReady={startupPriorityReady} />}
 
       {/* ── 美股持股頁 ── */}
       {activePage === 'us-holdings' && <UsHoldingsPage />}

@@ -4,6 +4,7 @@ import test from 'node:test'
 import { parse } from '@babel/parser'
 import { createTwQuoteClient, taiwanSession } from '../src/utils/twMarket.js'
 import { clearStaleTwQuote, mergeRealtimeQuote } from '../src/utils/twQuote.js'
+import { loadTwStartupQuotes } from '../src/utils/twStartup.js'
 
 // Exercise the actual refresh function without installing a DOM/test renderer.
 const appSource = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8')
@@ -14,6 +15,9 @@ const createRefresh = new Function('env', `with (env) { return (${appSource.slic
 const refreshKey = page.body.body.flatMap(node => node.type === 'VariableDeclaration' ? node.declarations : [])
   .find(node => node.id.name === 'visibleSymbolsKey').init
 const keyFor = new Function('activeTab', 'list', `return (${appSource.slice(refreshKey.start, refreshKey.end)});`)
+const appRoot = ast.program.body.find(node => node.type === 'ExportDefaultDeclaration').declaration
+const openingRefresh = appRoot.body.body.find(node => node.type === 'FunctionDeclaration' && node.id.name === 'loadOpeningQuotes')
+const createOpeningRefresh = new Function('env', `with (env) { return (${appSource.slice(openingRefresh.start, openingRefresh.end)}); }`)
 
 test('switching categories restarts refresh even when their symbol sets are identical or empty', () => {
   for (const items of [[], [{ symbol: '0050' }]]) {
@@ -170,3 +174,60 @@ for (const slowFails of [false, true]) {
     }
   })
 }
+
+test('app opening updates both stores before pages mount and preserves edits while loading later categories after a failure', async () => {
+  const now = Date.parse('2026-12-23T10:00:00+08:00')
+  let holdings = [{ symbol: '0050', name: '元大台灣50', shares: 1000, avgCost: 80 }]
+  let watchlist = {
+    watch1: { name: '關注', items: [{ symbol: '2330' }, { symbol: '6535' }] },
+    watch2: { name: 'ETF', items: [{ symbol: '0050' }, { symbol: '00719B' }, { symbol: '00981A' }, { symbol: '00403A' }] },
+    watch3: { name: 'AI', items: [{ symbol: '2383' }] },
+    watch4: { name: '金融航運', items: [{ symbol: '2881' }] },
+    watch5: { name: 'NPU', items: [{ symbol: '3711' }] },
+  }
+  const savedHoldings = [], savedLists = [], gates = []
+  let priorityReady = false
+  const client = createTwQuoteClient({ now: () => now, storage: () => null, fetchImpl: url => {
+    const symbols = new URL(url, 'https://test.local').searchParams.get('symbols').split(',')
+    return new Promise(resolve => gates.push({ symbols, resolve }))
+  } })
+  const opening = createOpeningRefresh({
+    loadTwStartupQuotes, fetchStockMapCached: client.fetchQuotes,
+    WATCH_KEYS: Object.keys(watchlist),
+    setHoldings: update => { holdings = update(holdings) }, saveHoldings: value => { savedHoldings.push(structuredClone(value)) },
+    setWatchlistMap: update => { watchlist = update(watchlist) }, saveWatchlist: value => { savedLists.push(structuredClone(value)) },
+    setStartupPriorityReady: ready => { priorityReady = ready },
+    clearStaleTwQuote: value => clearStaleTwQuote(value, now), mergeRealtimeQuote,
+  })
+  const success = gate => ({ ok: true, json: async () => ({ quotes: Object.fromEntries(gate.symbols.map(symbol => [symbol, {
+    symbol, provider: 'twse', price: 100, fetchedAt: now, quoteTime: now, tradeTime: now, priceSource: 'trade',
+  }])) }) })
+  const pending = opening(holdings, watchlist)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(gates.length, 2)
+  assert.ok(gates[0].symbols.includes('0050'), 'holdings lead the priority queue')
+
+  // A user edit during a source request must survive the incoming prices.
+  holdings = [{ ...holdings[0], shares: 2000 }]
+  watchlist = { ...watchlist, watch2: { ...watchlist.watch2, name: '我的ETF' } }
+  gates[0].resolve(success(gates[0]))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(priorityReady, false)
+  assert.equal(holdings[0].price, 100)
+  assert.equal(holdings[0].shares, 2000)
+  assert.equal(holdings[0].avgCost, 80)
+  assert.equal(watchlist.watch2.items.find(item => item.symbol === '0050').price, 100)
+  assert.equal(watchlist.watch2.name, '我的ETF')
+  assert.ok(savedHoldings.length > 0 && savedLists.length > 0, 'both stores are warmed without opening the watchlist page')
+
+  gates[1].resolve({ ok: false, status: 502, json: async () => ({ error: 'one priority batch timed out' }) })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(priorityReady, true)
+  assert.equal(gates.length, 3, 'later categories start despite a priority failure')
+  gates[2].resolve(success(gates[2]))
+  const result = await pending
+  assert.equal(result.errors.length, 1)
+  assert.equal(watchlist.watch3.items[0].price, 100)
+  assert.equal(watchlist.watch4.items[0].price, 100)
+  assert.equal(watchlist.watch5.items[0].price, 100)
+})
